@@ -37,6 +37,8 @@ import pending_expiry
 import settings
 import t3_client
 import t3_quota_relay as quota_relay
+import t3_thread_guard as thread_guard
+import t3_context_watch as context_watch
 from wecom_cli import cli_call
 
 ROOT = Path(__file__).resolve().parent
@@ -322,19 +324,17 @@ def enqueue_business(root, row):
         pass
     prefs = settings.read(root)
     explicit = context.get('explicit_model')
+    spec = explicit or prefs['entry_model']
+    req_provider, req_model, req_effort = spec['provider'], spec['model'], spec.get('effort')
+    route_kind = 'triage_hydrogen'
     if explicit:
-        req_provider = explicit['provider']
-        req_model = explicit['model']
-        req_effort = explicit.get('effort')
-        req_options = explicit.get('options') or {}
         route_kind = 'explicit_direct' if explicit.get('matches_defaults') else 'explicit_passthrough'
-    else:
-        entry = prefs['entry_model']
-        req_provider = entry['provider']
-        req_model = entry['model']
-        req_effort = entry.get('effort')
-        req_options = {}
-        route_kind = 'triage_hydrogen'
+    req_options = spec.get('options') or {}
+    try:
+        req_options = t3_client.resolve_model_options(root, req_provider, req_model, req_effort, req_options)
+    except ValueError:
+        # Let launch report an unsupported setting for this job alone.
+        pass
 
     queued = False
     with pending_expiry.native_reservation(root) as conn:
@@ -543,13 +543,23 @@ def _queue_post_append_receipt(root, msgid, context, change_ids, final_text):
     if manifest.get('group_reply') and manifest.get('return_route') != 'owner_private':
         raw = final_text.strip()
         try:
-            body = group_replies.public_text(raw, manifest, native=True, allow_web_links=True)
+            body = group_replies.public_text(raw, manifest, native=True, allow_web_links=True, max_bytes=None)
         except ValueError:
             clean = private_files.plain_source_citations(raw).strip()
             try:
-                body = group_replies.public_body(clean, manifest, allow_web_links=True)
-            except ValueError:
+                body = group_replies.public_body(clean, manifest, allow_web_links=True, max_bytes=None)
+            except ValueError as err:
+                with bdb(root, True) as c:
+                    chat_feedback.queue_group_review_alert(c, root, msgid, phase, str(err))
                 return
+        with bdb(root) as c:
+            body = chat_feedback.append_group_footer(c, root, msgid, body)
+        try:
+            body = group_replies.public_body(body, manifest, allow_web_links=True)
+        except ValueError as err:
+            with bdb(root, True) as c:
+                chat_feedback.queue_group_review_alert(c, root, msgid, phase, str(err))
+            return
     else:
         footer = chat_feedback.format_session_footer_for_case(root, msgid)
         body = chat_feedback.truncate_wecom_markdown(
@@ -694,17 +704,54 @@ def _bind_model_target_group(root, msgid, job, context, work, parsed, *, call=No
     return 'needs_ask', fallback_ask, job['context_hash']
 
 
+def _requested_options(job):
+    try:
+        options = json.loads(job['requested_options_json'] or '{}')
+    except (TypeError, ValueError):
+        return {}
+    return options if isinstance(options, dict) else {}
+
+
 def _default_launch(root, job, context, provider, model, *, lightweight):
-    options = {}
-    if (not context.get('explicit_model') and t3_client.load_config(root).get('quota_relay_enabled')
-            and quota_relay.pool_for_model(provider, model) == quota_relay.GEMINI
-            and quota_relay.is_pool_exhausted(root, quota_relay.GEMINI)):
+    explicit = context.get('explicit_model')
+    if explicit and explicit.get('matches_defaults') is False:
+        entry = settings.read(root)['entry_model']
+        options = t3_client.resolve_model_options(root, entry['provider'], entry['model'], entry.get('effort'))
+        return entry['provider'], entry['model'], ({'options': options} if options else {})
+
+    stored_options = _requested_options(job)
+    effort = job['requested_effort']
+    base_options = stored_options
+    if (provider, model) != (job['requested_provider'], job['requested_model']):
+        spec = explicit or settings.read(root)['entry_model']
+        effort, base_options = spec.get('effort'), spec.get('options')
+    elif job['route_kind'] in ESCALATED_ROUTES and effort == 'xhigh' and not stored_options:
+        # Older workers queued escalations without options. Apply the new
+        # default to a pending Neon launch when it is still the configured default.
+        escalation = settings.read(root)['escalation_model']
+        if escalation == settings.DEFAULT_ESCALATION and (provider, model) == (escalation['provider'], escalation['model']):
+            effort = escalation['effort']
+
+    fallback = (
+        not explicit and t3_client.load_config(root).get('quota_relay_enabled')
+        and quota_relay.pool_for_model(provider, model) == quota_relay.GEMINI
+        and quota_relay.is_pool_exhausted(root, quota_relay.GEMINI)
+    )
+    if fallback:
         target = quota_relay.choose_relay_target(root, quota_relay.GEMINI, lightweight=lightweight)
         if not target['ok']:
             raise RuntimeError('quota_default_launch_blocked: ' + target['reason'])
         provider, model, options = target['provider'], target['model'], target['options']
+        effort = next(iter(options.values()), None)
+    else:
+        options = t3_client.resolve_model_options(root, provider, model, effort, base_options)
+
+    if (provider, model, effort, options) != (
+        job['requested_provider'], job['requested_model'], job['requested_effort'], stored_options,
+    ):
         update_state(root, job['msgid'], 'running', requested_provider=provider, requested_model=model,
-                     requested_options_json=canonical(options), requested_effort=next(iter(options.values()), None))
+                     requested_options_json=canonical(options), requested_effort=effort)
+    if fallback:
         log(root, job['msgid'], 't3_proactive_pool_fallback', f'{provider}/{model}')
     return provider, model, ({'options': options} if options else {})
 
@@ -739,7 +786,8 @@ def _park_for_clarification(root, msgid, thread_id, link, manifest, parsed, used
         qid, _ = clarifications.open_question(
             conn, msgid, thread_id=thread_id, chat=manifest['chatid'], sender=manifest['sender'],
             origin=origin, reason=reason, questions=parsed.get('questions') or [],
-            summary=parsed.get('summary') or '', quiet=manifest.get('return_route') == 'quiet',
+            checkpoint=parsed.get('checkpoint', False), checkpoint_stage=parsed.get('checkpoint_stage', ''),
+            attachments=parsed.get('attachments'), summary=parsed.get('summary') or '', quiet=manifest.get('return_route') == 'quiet',
             bot_channel=manifest.get('bot_channel'),
         )
         conn.execute(
@@ -751,6 +799,43 @@ def _park_for_clarification(root, msgid, thread_id, link, manifest, parsed, used
         conn.execute('INSERT INTO expiry_native.log(at,msgid,kind,detail) VALUES(?,?,?,?)',
                      (stamp(), msgid, 'clarification_asked', f'{qid} {reason[:180]}'))
     return True
+
+
+def _completion_model_telemetry(root, job, thread_id, run_id):
+    requested = {
+        'provider': job['requested_provider'],
+        'model': job['requested_model'],
+        'effort': job['requested_effort'],
+        'options': _requested_options(job),
+    }
+    dispatched = {key: requested[key] for key in ('provider', 'model', 'options')}
+    observed = dict(native_model=None, native_thread_id=None, source=None)
+    if thread_id:
+        runtime = {}
+        try:
+            runtime = t3_client.inspect_thread_runtime(root, thread_id, run_id=run_id) or {}
+            if runtime.get('run_provider') or runtime.get('run_model'):
+                options = runtime.get('run_options')
+                if isinstance(options, list):
+                    options = {opt['id']: opt['value'] for opt in options
+                               if isinstance(opt, dict) and isinstance(opt.get('id'), str) and 'value' in opt}
+                dispatched = {
+                    'provider': runtime.get('run_provider') or requested['provider'],
+                    'model': runtime.get('run_model') or requested['model'],
+                    'options': options if isinstance(options, dict) else {},
+                }
+        except Exception:
+            # Receipts still work if the projection is unavailable or changes format.
+            runtime = {}
+        try:
+            native = t3_client.inspect_native_model(
+                root, thread_id, provider_thread_id=runtime.get('provider_thread_id'),
+            )
+            if isinstance(native, dict):
+                observed = {key: native.get(key) for key in observed}
+        except Exception:
+            pass
+    return dict(requested=requested, dispatched=dispatched, observed=observed)
 
 
 def _handle_outcome(root, msgid, lease, job, context, work, res, *, allow_escalate=True, explicit_passthrough=None, post_append_cids=None, stop_mailbox=None, defer_relay_wait=False):
@@ -799,7 +884,34 @@ def _handle_outcome(root, msgid, lease, job, context, work, res, *, allow_escala
                 return _handle_outcome(root, msgid, lease, bound, context, work, outcome, allow_escalate=allow_escalate,
                                        explicit_passthrough=explicit_passthrough, post_append_cids=post_append_cids,
                                        stop_mailbox=stop_mailbox)
-        err = str(res.get('error') or res.get('reply') or f't3_exit_{res["exit_code"]}')
+        auth_detail = None
+        try:
+            reconnected = thread_guard.try_reconnect_feiyu_job(
+                root, job, context, work, res, defer_wait=defer_relay_wait,
+            )
+        except (OSError, RuntimeError, ValueError, sqlite3.Error, subprocess.TimeoutExpired) as exc:
+            log(root, msgid, 'auth_reconnect_error', str(exc))
+            reconnected = None
+        if isinstance(reconnected, dict):
+            if reconnected.get('reconnected'):
+                if defer_relay_wait:
+                    return True
+                with db(root) as conn:
+                    bound = conn.execute('SELECT * FROM t3_jobs WHERE msgid=?', (msgid,)).fetchone()
+                outcome = t3_client.wait_for_thread(
+                    root,
+                    reconnected['thread_id'],
+                    run_id=reconnected.get('run_id'),
+                    prev_run_id=reconnected.get('prev_run_id'),
+                    prev_run_count=reconnected.get('prev_run_count'),
+                )
+                return _handle_outcome(root, msgid, lease, bound, context, work, outcome, allow_escalate=allow_escalate,
+                                       explicit_passthrough=explicit_passthrough, post_append_cids=post_append_cids,
+                                       stop_mailbox=stop_mailbox)
+            if reconnected.get('deferred'):
+                return True
+            auth_detail = reconnected.get('detail')
+        err = str(auth_detail or res.get('error') or res.get('reply') or f't3_exit_{res["exit_code"]}')
         with db(root) as conn:
             changed = conn.execute("UPDATE t3_jobs SET state='failed',updated=?,t3_archive_after=?,detail=? "
                                    "WHERE msgid=? AND lease IS ? AND t3_thread_id IS ? AND state='running'",
@@ -865,6 +977,12 @@ def _handle_outcome(root, msgid, lease, job, context, work, res, *, allow_escala
         heavy = esc_info['workload_tier'] != 'light' or job['execution_slot'] in HEAVY_SLOTS
         esc_cfg = settings.read(root)['escalation_model']
         esc_provider, esc_model, esc_effort = esc_cfg['provider'], esc_cfg['model'], esc_cfg.get('effort')
+        try:
+            esc_options = t3_client.resolve_model_options(root, esc_provider, esc_model, esc_effort)
+        except ValueError as exc:
+            update_state(root, msgid, 'failed', detail=str(exc), t3_archive_after=_archive_deadline(root))
+            log(root, msgid, 't3_escalation_option_unavailable', str(exc))
+            return False
         update_state(
             root, msgid, 'running',
             t3_triage_thread_id=thread_id,
@@ -879,13 +997,13 @@ def _handle_outcome(root, msgid, lease, job, context, work, res, *, allow_escala
             lease_fields = ', lease=NULL, pid=NULL, worker_identity=NULL' if heavy else ''
             changed = conn.execute(
                 'UPDATE expiry_native.t3_jobs SET state=?, execution_slot=?, route_kind=?, '
-                'requested_provider=?, requested_model=?, requested_effort=?, requested_options_json=NULL, '
+                'requested_provider=?, requested_model=?, requested_effort=?, requested_options_json=?, '
                 'escalate_info_json=?, t3_thread_id=NULL, t3_link=NULL, clarification_qid=NULL, '
                 't3_archive_after=NULL, updated=?, last_event=?, detail=?' + lease_fields +
                 " WHERE msgid=? AND state='running' AND lease IS ?",
                 ('heavy_queued' if heavy else 'running', 'regular' if heavy else 'light',
                  'escalated_neon' if heavy else 'escalated_light', esc_provider, esc_model, esc_effort,
-                 canonical(esc_info), stamp(), 'heavy_queued' if heavy else 'escalating_to_neon',
+                 canonical(esc_options), canonical(esc_info), stamp(), 'heavy_queued' if heavy else 'escalating_to_neon',
                  detail, msgid, job['lease']),
             ).rowcount
             if not changed:
@@ -985,6 +1103,7 @@ def _handle_outcome(root, msgid, lease, job, context, work, res, *, allow_escala
         'used_models': used_models,
         'result_hash': result_hash,
         'completed_at': stamp(),
+        'model_telemetry': _completion_model_telemetry(root, job, thread_id, res.get('run_id')),
     }
     if bind_status in ('bound_group', 'bound_private', 'already_bound') and bind_payload:
         receipt['target_group'] = bind_payload
@@ -1252,7 +1371,7 @@ def _recover_from_live_t3(root, job, *, stop_mailbox=None):
     if job['route_kind'] in ESCALATED_ROUTES and tid == job['t3_triage_thread_id']:
         return None
     try:
-        info = t3_client.show_thread(root, tid, messages=8)
+        info = t3_client.show_thread(root, tid, messages=8, timeout=15)
     except Exception:
         return None
     thread = info.get('thread') if isinstance(info, dict) else None
@@ -1358,7 +1477,7 @@ def _recover_from_live_t3(root, job, *, stop_mailbox=None):
     return 'recovered'
 
 
-def reconcile(root):
+def reconcile(root, *, on_progress=None):
     """Crash recovery audit for active T3 workers. Never auto-replays uncertain work."""
     with db(root) as conn:
         # Legacy initial jobs used the regular schema default. Old resume jobs kept their prior slot.
@@ -1374,6 +1493,11 @@ def reconcile(root):
     for job in active:
         if job['worker_identity'] and _process_identity(job['pid']) == job['worker_identity']:
             continue
+        if on_progress:
+            try:
+                on_progress()
+            except Exception:
+                pass
         proof = _completion_proof(job)
         if proof:
             update_state(
@@ -1601,7 +1725,23 @@ def serve(stop, root, on_change=None):
             return
         signal = T3Signal(root)
         quota_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix='t3-quota-audit')
+        archive_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix='t3-archive-audit')
         quota_future = None
+        archive_future = None
+
+        def _run_thread_audits():
+            try:
+                quota_relay.sweep_all_t3_threads(root)
+            except Exception as exc:
+                log(root, '', 't3_quota_sweep_error', str(exc))
+            try:
+                thread_guard.sweep_all_threads(root)
+            except Exception as exc:
+                log(root, '', 't3_thread_guard_error', str(exc))
+            try:
+                context_watch.sweep(root)
+            except Exception as exc:
+                log(root, '', 't3_context_watch_error', str(exc))
 
         def queue_quota_audit():
             nonlocal quota_future
@@ -1612,7 +1752,18 @@ def serve(stop, root, on_change=None):
                     quota_future.result()
                 except Exception as exc:
                     log(root, '', 't3_quota_sweep_error', str(exc))
-            quota_future = quota_worker.submit(quota_relay.sweep_all_t3_threads, root)
+            quota_future = quota_worker.submit(_run_thread_audits)
+
+        def queue_archive_sweep():
+            nonlocal archive_future
+            if archive_future is not None:
+                if not archive_future.done():
+                    return
+                try:
+                    archive_future.result()
+                except Exception as exc:
+                    log(root, '', 't3_archive_sweep_error', type(exc).__name__)
+            archive_future = archive_worker.submit(sweep_auto_archive, root)
 
         def heartbeat():
             t3_st = t3_client.server_status(root)
@@ -1634,31 +1785,29 @@ def serve(stop, root, on_change=None):
                 'private_office_burst_slots': light,
             }))
 
-        try:
-            queue_quota_audit()
-            reconcile(root)
+        def safe_heartbeat():
             try:
-                sweep_auto_archive(root)
-            except Exception as exc:
-                log(root, '', 't3_archive_sweep_error', type(exc).__name__)
+                heartbeat()
+            except OSError:
+                pass
+
+        try:
+            safe_heartbeat()
+            queue_quota_audit()
+            reconcile(root, on_progress=safe_heartbeat)
+            queue_archive_sweep()
             next_audit = time.monotonic() + 30
             while not stop.is_set():
                 try:
                     if time.monotonic() >= next_audit:
-                        reconcile(root)
+                        reconcile(root, on_progress=safe_heartbeat)
                         queue_quota_audit()
-                        try:
-                            sweep_auto_archive(root)
-                        except Exception as exc:
-                            log(root, '', 't3_archive_sweep_error', type(exc).__name__)
+                        queue_archive_sweep()
                         next_audit = time.monotonic() + 30
                     for _ in range(sum(slot_limits(t3_client.load_config(root)))):
                         if stop.is_set() or not tick(root):
                             break
-                    try:
-                        heartbeat()
-                    except OSError:
-                        pass
+                    safe_heartbeat()
                 except Exception as exc:
                     log(root, '', 't3_dispatcher_error', type(exc).__name__)
                 while not stop.is_set():
@@ -1668,12 +1817,10 @@ def serve(stop, root, on_change=None):
                         break
                     if time.monotonic() >= next_audit:
                         break
-                    try:
-                        heartbeat()
-                    except OSError:
-                        pass
+                    safe_heartbeat()
         finally:
             quota_worker.shutdown(wait=True)
+            archive_worker.shutdown(wait=True)
             signal.close()
 
 

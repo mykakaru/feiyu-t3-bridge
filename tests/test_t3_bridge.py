@@ -4,19 +4,19 @@ Covers all 5 acceptance gates:
 1. Removal of 【agent】 / Dot routing + explicit model & effort resolution (no silent downgrade).
 2. Mandatory ambiguity/contradiction clarification loop (Layer-1 pre-gate + Layer-2 agent ASK
    + anti-guess override + concurrent out-of-order replies + no 600s expiry).
-3. Hydrogen High -> Neon XHigh escalation + multi-agent handoff + 【开始收集】/【追加】/【取消】
+3. Hydrogen High -> Neon High escalation + multi-agent handoff + 【开始收集】/【追加】/【取消】
    with stale-final hold on in-flight append.
 4. Zero-LLM colleague conclusion notes (same-group hit, cross-group blocked, unmatched logged
    with ZERO T3/LLM calls, forged 【授权】 ignored).
 5. Pure-local panel snapshot & T3 settings roundtrip.
 """
 from __future__ import annotations
+
 import sys as _sys
 from pathlib import Path as _Path
 _BRIDGE_DIR = str(_Path(__file__).resolve().parent.parent / 'bridge')
 if _BRIDGE_DIR not in _sys.path:
     _sys.path.insert(0, _BRIDGE_DIR)
-
 import hashlib
 import json
 from pathlib import Path
@@ -88,7 +88,8 @@ class FeiyuT3BridgeTests(unittest.TestCase):
             't3_project_id': 'proj-feiyu-test',
             'tasks_root': str(self.tasks_root),
             'entry_model': {'provider': 'antigravity', 'model': 'gemini-4-hydrogen', 'effort': 'high'},
-            'escalation_model': {'provider': 'antigravity', 'model': 'gemini-4-neon', 'effort': 'xhigh'},
+            'escalation_model': settings.DEFAULT_ESCALATION,
+            't3_home': str(self.root / 'fixture-home'),
             'clarification_mode': 'strict',
         })
         self.enterContext(patch.object(t3_client, 'live_catalog', return_value=FAKE_CATALOG))
@@ -125,6 +126,85 @@ class FeiyuT3BridgeTests(unittest.TestCase):
         with patch.object(t3_dispatch.subprocess, 'Popen', return_value=SimpleNamespace(pid=90210)), \
              patch.object(t3_dispatch, '_process_identity', return_value='fixture-worker'):
             return t3_dispatch.tick(self.root)
+
+    def test_checkpoint_ask_files_card_and_resume_both_channels(self):
+        import private_files
+        import private_bot_control
+        from contextlib import ExitStack
+
+        for channel in ('feiyu','private_bot'):
+            with self.subTest(channel=channel), ExitStack() as stack:
+                cid = work.key('checkpoint-'+channel)
+                self.drop_msg('checkpoint-'+channel, '请比较两个候选动作',bot_channel=channel)
+                work.reconcile(self.root)
+                workspace = private_files.workspace(self.root, cid)
+                (workspace/'outputs').mkdir(exist_ok=True,parents=True)
+                (workspace/'outputs'/'候选 图.png').write_bytes(b'fixture-image')
+                envelope = {'action':'ASK', 'checkpoint':True, 'checkpoint_stage':'方案对比', 'attachments':['outputs/候选 图.png'],
+                            'reason':'需要选择', 'questions':[{'question':'哪个更好？','options':['方案甲','乙']} ]}
+                raw = ambiguity_gate.JSON_START + json.dumps(envelope) + ambiguity_gate.JSON_END
+                parsed = ambiguity_gate.parse_t3_response(raw)
+                self.assertTrue(parsed['checkpoint'])
+                manifest = dict(chatid=CLI_OWNER,sender=CLI_OWNER,bot_channel=channel)
+                t3_dispatch._park_for_clarification(self.root,cid,'th-'+channel,'',manifest,parsed,[],origin='test')
+                with work.db(self.root, True) as c:
+                    q = c.execute('SELECT * FROM clarifications WHERE case_id=?',(cid,)).fetchone()
+                    self.assertEqual(q['checkpoint_stage'],'方案对比')
+                    self.assertIn('断点确认〔'+cid[-7:]+'〕',q['prompt_text'])
+                    self.assertEqual(json.loads(q['attachments_json']),envelope['attachments'])
+                    c.execute("UPDATE chat_receipts SET state='disabled' WHERE state='ready' AND (case_id<>? OR phase NOT LIKE 'clarify:%')",(cid,))
+                sent = []
+                def send_cli(args):
+                    sent.append(json.loads(args[-1])['markdown']['content'])
+                    return {'success':True}
+                if channel=='private_bot':
+                    stack.enter_context(patch.object(private_bot_control,'status',return_value={'authenticated':True}))
+                    send_file = stack.enter_context(patch.object(private_bot_control,'send_file',return_value={'success':True}))
+                    stack.enter_context(patch.object(private_bot_control,'send_markdown',side_effect=lambda r,t,b: (sent.append(b) or {'success':True})))
+                else:
+                    stack.enter_context(patch.object(chat_feedback,'destination',return_value=CLI_OWNER))
+                    send_file = stack.enter_context(patch.object(private_files,'file_card'))
+                self.assertTrue(chat_feedback.deliver_one(self.root,send_cli))
+                send_file.assert_called_once()
+                self.assertTrue(sent[0].startswith('断点确认〔'))
+                self.assertIn('附件《候选 图.png》', sent[0])
+                self.drop_msg('reply-'+channel,'选B',quotes=[sent[0]],bot_channel=channel)
+                work.reconcile(self.root)
+                with work.db(self.root) as c:
+                    self.assertEqual(tuple(c.execute('SELECT state,answer_text FROM clarifications WHERE case_id=?',(cid,)).fetchone()),('answered','选B'))
+
+    def test_checkpoint_inline_links_and_rejected_files_preserve_question(self):
+        import private_files
+        import private_bot_control
+        cid = work.key('checkpoint-bounds')
+        self.drop_msg('checkpoint-bounds', '请比较两组候选', bot_channel='private_bot')
+        work.reconcile(self.root)
+        workspace = private_files.workspace(self.root, cid)
+        (workspace/'outputs').mkdir(exist_ok=True,parents=True)
+        (workspace/'private.pdf').write_bytes(b'do not deliver')
+        (workspace/'outputs'/'draft.png').write_bytes(b'fixture')
+        raw = ('候选见[预览](outputs/draft.png)\n' + ambiguity_gate.JSON_START +
+               json.dumps(dict(action='ASK', checkpoint=True, reason='请选择',
+                               attachments=['outputs/../private.pdf','C:/other/secret.png'])) + ambiguity_gate.JSON_END)
+        parsed = ambiguity_gate.parse_t3_response(raw)
+        self.assertIn('outputs/draft.png',parsed['attachments'])
+        t3_dispatch._park_for_clarification(self.root,cid,'th-1','',dict(chatid=CLI_OWNER,sender=CLI_OWNER,bot_channel='private_bot'),
+                                            parsed,[],origin='test')
+        with work.db(self.root, True) as c:
+            c.execute("UPDATE chat_receipts SET state='disabled' WHERE phase NOT LIKE 'clarify:%'")
+        with patch.object(private_bot_control,'status',return_value={'authenticated':True}), \
+             patch.object(private_bot_control,'send_file',return_value={'success':False,'stage':'send','errcode':40006}) as files, \
+             patch.object(private_bot_control,'send_markdown',return_value={'success':True}) as card:
+            chat_feedback.deliver_one(self.root,lambda _: self.fail('wrong channel'))
+        files.assert_called_once()
+        self.assertEqual(files.call_args.args[2].name,'draft.png')
+        text = card.call_args.args[2]
+        self.assertTrue(text.startswith('断点确认〔'))
+        self.assertIn('未交付',text)
+        self.assertNotIn('C:/other',text)
+        with work.db(self.root) as c:
+            self.assertEqual(c.execute("SELECT state FROM chat_receipts WHERE phase LIKE 'clarify:%'").fetchone()[0],'file_incomplete')
+            self.assertEqual(c.execute("SELECT state FROM clarifications").fetchone()[0],'open')
 
     def test_dual_pools_fill_in_one_round_and_refill_independently(self):
         for index in range(14):
@@ -201,6 +281,7 @@ class FeiyuT3BridgeTests(unittest.TestCase):
         work.reconcile(self.root)
         cid = work.key('light-esc')
         self.assertTrue(self.tick_without_process())
+        self.assertEqual(json.loads(self.t3_job(cid)['requested_options_json']), {'thought_level': 'high'})
         replies = [
             {'action': 'ESCALATE', 'workload_tier': 'light', 'escalate': {'triage_summary': '外部桥接方案'}},
             {'action': 'ASK', 'reason': '确认研究范围', 'questions': [{'id': 'q1', 'question': '范围？', 'options': ['调度', '回报']}]},
@@ -209,8 +290,11 @@ class FeiyuT3BridgeTests(unittest.TestCase):
 
         def start(_root, _project, _provider, model, _title, prompt, **_kw):
             calls.append(model)
+            self.assertEqual(_kw['options'], {'thought_level': 'high'})
             if len(calls) == 2:
                 job = self.t3_job(cid)
+                self.assertEqual(job['requested_effort'], 'high')
+                self.assertEqual(json.loads(job['requested_options_json']), {'thought_level': 'high'})
                 self.assertEqual((job['state'], job['execution_slot'], job['route_kind']), ('running', 'light', 'escalated_light'))
                 self.assertIn('外部桥接方案', prompt)
             return {'exit_code': 0, 'thread_id': f'th-light-{len(calls)}',
@@ -368,6 +452,60 @@ class FeiyuT3BridgeTests(unittest.TestCase):
         self.assertEqual(j_astra['route_kind'], 'explicit_passthrough')
         self.assertEqual(j_astra['requested_model'], 'gpt-6.2-astra')
         self.assertEqual(j_astra['requested_effort'], 'max')
+
+    def test_explicit_model_options_at_launch(self):
+        cases = [
+            ('explicit_direct', 'gpt-6.2-astra low', 'codex', 'gpt-6.2-astra',
+             {'reasoningEffort': 'low'}, {'reasoningEffort': 'low'}),
+            ('explicit_passthrough', '6.2solmax ultrafast', 'antigravity', 'gemini-4-hydrogen',
+             {'thought_level': 'high'}, {'reasoningEffort': 'max', 'serviceTier': 'ultrafast'}),
+        ]
+        for route, spec, provider, model, launch_options, requested_options in cases:
+            with self.subTest(route=route):
+                self.drop_msg(route, f'【模型：{spec}】请核对工作清单')
+                work.reconcile(self.root)
+                cid = work.key(route)
+                job = self.t3_job(cid)
+                self.assertEqual(job['route_kind'], route)
+                self.assertEqual(json.loads(job['requested_options_json']), requested_options)
+                self.assertTrue(self.tick_without_process())
+                reply = ambiguity_gate.JSON_START + '{"action":"COMPLETED","final_answer":"核对完成"}' + ambiguity_gate.JSON_END
+                runtime = dict(run_provider=provider, run_model=model,
+                               run_options=[dict(id=k, value=v) for k, v in launch_options.items()])
+                with patch.object(t3_client, 'start_thread', return_value=dict(
+                    exit_code=0, thread_id=route, run_id='test-run', reply=reply,
+                )) as start, patch.object(t3_client, 'show_thread', return_value={}), \
+                     patch.object(t3_client, 'inspect_thread_runtime', return_value=runtime) as inspect:
+                    self.assertTrue(t3_dispatch.run_job(self.root, cid, self.t3_job(cid)['lease']))
+                self.assertEqual(start.call_args.args[2:4], (provider, model))
+                self.assertEqual(start.call_args.kwargs['options'], launch_options)
+                if route == 'explicit_passthrough':
+                    self.assertIn(json.dumps(requested_options), start.call_args.args[5])
+                inspect.assert_called_with(self.root, route, run_id='test-run')
+                job = self.t3_job(cid)
+                receipt = json.loads((Path(job['workspace']) / 'completion.json').read_text(encoding='utf-8'))
+                self.assertEqual(receipt['model_telemetry'], {
+                    'requested': dict(provider=job['requested_provider'], model=job['requested_model'],
+                                      effort=job['requested_effort'], options=requested_options),
+                    'dispatched': dict(provider=provider, model=model, options=launch_options),
+                    'observed': dict(native_model=None, native_thread_id=None, source=None),
+                })
+
+    def test_queued_legacy_neon_escalation_uses_new_default_effort(self):
+        self.drop_msg('legacy-escalation', '检查现有流程')
+        work.reconcile(self.root)
+        cid = work.key('legacy-escalation')
+        t3_dispatch.update_state(
+            self.root, cid, 'running', route_kind='escalated_neon', requested_provider='antigravity',
+            requested_model='gemini-4-neon', requested_effort='xhigh', requested_options_json=None,
+        )
+        launch = t3_dispatch._default_launch(
+            self.root, self.t3_job(cid), {}, 'antigravity', 'gemini-4-neon', lightweight=False,
+        )
+        self.assertEqual(launch, ('antigravity', 'gemini-4-neon', {'options': {'thought_level': 'high'}}))
+        job = self.t3_job(cid)
+        self.assertEqual(job['requested_effort'], 'high')
+        self.assertEqual(json.loads(job['requested_options_json']), {'thought_level': 'high'})
 
     def test_2_pregate_contradiction_clarification_and_resume_without_expiry(self):
         # Contradictory request: read-only AND direct submit
@@ -816,10 +954,10 @@ class FeiyuT3BridgeTests(unittest.TestCase):
         import group_relay
         import private_bot_control
 
-        room_id = 'wrk_fixture_group_02xxxxxxxxxx'
+        room_id = 'wrk_fixture_group_01xxxxxxxxxx'
         fake_sessions = {
             'sessions': [
-                {'chat_id': CLI_OWNER, 'chat_name': '纪光宇', 'chat_type': 'single', 'last_msg_time': '2026-11-21 14:00:00'},
+                {'chat_id': CLI_OWNER, 'chat_name': '示例主人', 'chat_type': 'single', 'last_msg_time': '2026-11-21 14:00:00'},
                 {'chat_id': room_id, 'chat_name': 'AI测试群', 'chat_type': 'group', 'last_msg_time': '2026-11-21 14:00:00'},
             ]
         }
@@ -981,18 +1119,18 @@ class FeiyuT3BridgeTests(unittest.TestCase):
         """Model-assisted target_group judgment, local speaker clues, <=3 narrowing ASK, private cancel, and fail-closed verification."""
         import group_relay
 
-        room_ai = 'wrk_fixture_group_02xxxxxxxxxx'
-        room_rig = 'wrk_fixture_group_03xxxxxxxxxx'
-        room_alice = 'wrk_fixture_group_04xxxxxxxxxx'
-        room_gong = 'wrk_fixture_group_05xxxxxxxxxx'
-        room_grab = 'wrk_fixture_group_06xxxxxxxxxx'
+        room_ai = 'wrk_fixture_group_01xxxxxxxxxx'
+        room_rig = 'wrk_fixture_group_02xxxxxxxxxx'
+        room_peter = 'wrk_fixture_group_03xxxxxxxxxx'
+        room_gong = 'wrk_fixture_group_04xxxxxxxxxx'
+        room_grab = 'wrk_fixture_group_05xxxxxxxxxx'
 
         fake_sessions = {
             'sessions': [
-                {'chat_id': CLI_OWNER, 'chat_name': '纪光宇', 'chat_type': 'single', 'last_msg_time': '2026-11-21 15:00:00'},
+                {'chat_id': CLI_OWNER, 'chat_name': '示例主人', 'chat_type': 'single', 'last_msg_time': '2026-11-21 15:00:00'},
                 {'chat_id': room_ai, 'chat_name': 'AI测试群', 'chat_type': 'group', 'last_msg_time': '2026-11-21 14:30:00'},
-                {'chat_id': room_grab, 'chat_name': '交互系统优化群', 'chat_type': 'group', 'last_msg_time': '2026-11-21 14:10:00'},
-                {'chat_id': room_alice, 'chat_name': '', 'chat_type': 'group', 'last_msg_time': '2026-11-21 13:50:00'},
+                {'chat_id': room_grab, 'chat_name': '示例优化群', 'chat_type': 'group', 'last_msg_time': '2026-11-21 14:10:00'},
+                {'chat_id': room_peter, 'chat_name': '', 'chat_type': 'group', 'last_msg_time': '2026-11-21 13:50:00'},
                 {'chat_id': room_gong, 'chat_name': '', 'chat_type': 'group', 'last_msg_time': '2026-11-21 13:40:00'},
                 {'chat_id': room_rig, 'chat_name': '角色动作联调群', 'chat_type': 'group', 'last_msg_time': '2026-11-21 13:20:00'},
             ]
@@ -1011,9 +1149,9 @@ class FeiyuT3BridgeTests(unittest.TestCase):
             raise AssertionError(f'unexpected cli call: {args}')
 
         # Seed local SQLite group sources so unnamed groups have real recent speaker/mention clues.
-        self.drop_msg('src_alice_1', '@大肥鱼 @alice(示例成员A) 体积火 VDB 方案怎么优化', sender='U_PEER_0001', chat=room_alice, chattype='group')
-        self.drop_msg('src_gong_1', '@大肥鱼 示例成员B问桥接软件怎么打包成 skill', sender='U_PEER_0002', chat=room_gong, chattype='group')
-        self.drop_msg('src_rig_1', '@大肥鱼 男主空手疾跑的动画路径是什么', sender='U_PEER_0003', chat=room_rig, chattype='group')
+        self.drop_msg('src_peter_1', '@大肥鱼 @alice(示例成员A) 体积火 VDB 方案怎么优化', sender='U_FIXTURE_0001', chat=room_peter, chattype='group')
+        self.drop_msg('src_gong_1', '@大肥鱼 示例成员B问桥接软件怎么打包成 skill', sender='U_FIXTURE_0002', chat=room_gong, chattype='group')
+        self.drop_msg('src_rig_1', '@大肥鱼 男主空手疾跑的动画路径是什么', sender='U_FIXTURE_0003', chat=room_rig, chattype='group')
         with patch('wecom_cli.cli_call', side_effect=fake_cli), patch.object(t3_dispatch, 'cli_call', side_effect=fake_cli):
             work.reconcile(self.root)
 
@@ -1028,10 +1166,10 @@ class FeiyuT3BridgeTests(unittest.TestCase):
             self.assertEqual(mf['target_group']['resolution'], 'deterministic')
             self.assertNotIn('group_target_resolution', mf)
 
-        # 2. Fuzzy skip-character ("男主适配") -> enters T3 with pending_model_selection (no pre-gate dump!),
+        # 2. Fuzzy skip-character ("角色联调") -> enters T3 with pending_model_selection (no pre-gate dump!),
         #    model binds 角色动作联调群 -> draft preview shows resolution reason -> owner replies "发" -> sent!
         with patch('wecom_cli.cli_call', side_effect=fake_cli):
-            self.drop_msg('m_fuzzy_rig', '查一下空手疾跑动画路径，发到男主适配')
+            self.drop_msg('m_fuzzy_rig', '查一下空手疾跑动画路径，发到角色联调')
             work.reconcile(self.root)
         cid_rig = work.key('m_fuzzy_rig')
         with work.db(self.root) as c:
@@ -1041,7 +1179,7 @@ class FeiyuT3BridgeTests(unittest.TestCase):
             self.assertNotIn('target_group', mf_rig)
             gtr = mf_rig['group_target_resolution']
             self.assertEqual(gtr['status'], 'pending_model_selection')
-            self.assertEqual(gtr['query'], '男主适配')
+            self.assertEqual(gtr['query'], '角色联调')
             self.assertEqual(gtr['suggested_top3'][0], room_rig)
 
         rig_reply = (
@@ -1051,7 +1189,7 @@ class FeiyuT3BridgeTests(unittest.TestCase):
                 'reason': '已查到并锁定角色动作联调群群',
                 'assumptions_checked': ['目标群按跳字缩写唯一匹配角色动作联调群'],
                 'unconfirmed_critical_assumptions': [],
-                'target_group': {'chat_id': room_rig, 'chat_name': '角色动作联调群', 'reason': '跳字缩写「男主适配」唯一匹配「角色动作联调群」'},
+                'target_group': {'chat_id': room_rig, 'chat_name': '角色动作联调群', 'reason': '跳字缩写「角色联调」唯一匹配「角色动作联调群」'},
                 'final_answer': '空手疾跑动画路径位于 /Game/Characters/Hero/Locomotion/AS_Hero_Sprint。',
             }, ensure_ascii=False)
             + '\n<<<END_FEIYU_JSON>>>'
@@ -1090,22 +1228,22 @@ class FeiyuT3BridgeTests(unittest.TestCase):
             pass
         self.assertTrue(any(s['chat_id'] == room_rig and 'AS_Hero_Sprint' in s['markdown']['content'] for s in sends))
 
-        # 3. Speaker clue on unnamed group ("发到alice的那个群") -> local @alice(示例成员A) ranks unnamed group #1,
+        # 3. Speaker clue on unnamed group ("发到peter的那个群") -> local @alice(示例成员A) ranks unnamed group #1,
         #    model narrows to <=3 candidates -> ASK -> owner replies "A" -> resumes & binds -> draft preview!
         with patch('wecom_cli.cli_call', side_effect=fake_cli):
-            self.drop_msg('m_alice', '整理下体积火方案，发到alice的那个群')
+            self.drop_msg('m_peter', '整理下体积火方案，发到peter的那个群')
             work.reconcile(self.root)
-        cid_alice = work.key('m_alice')
+        cid_peter = work.key('m_peter')
         with work.db(self.root) as c:
-            mf_p = json.loads(c.execute('SELECT frozen FROM cases WHERE id=?', (cid_alice,)).fetchone()['frozen'])['manifest']
+            mf_p = json.loads(c.execute('SELECT frozen FROM cases WHERE id=?', (cid_peter,)).fetchone()['frozen'])['manifest']
             gtr_p = mf_p['group_target_resolution']
             self.assertEqual(gtr_p['status'], 'pending_model_selection')
-            self.assertEqual(gtr_p['suggested_top3'][0], room_alice)
+            self.assertEqual(gtr_p['suggested_top3'][0], room_peter)
             top_group = gtr_p['available_groups'][0]
-            self.assertEqual(top_group['chat_id'], room_alice)
+            self.assertEqual(top_group['chat_id'], room_peter)
             self.assertIn('@alice(示例成员A)', top_group['mentioned_names'])
 
-        ask_alice = (
+        ask_peter = (
             '<<<FEIYU_JSON>>>\n'
             + json.dumps({
                 'action': 'ASK',
@@ -1114,7 +1252,7 @@ class FeiyuT3BridgeTests(unittest.TestCase):
                     'id': 'target_group',
                     'question': '你指的是哪个群？',
                     'options': [
-                        f'未命名群（尾号 {room_alice[-8:]} · 近期提及 @alice(示例成员A) / 体积火）',
+                        f'未命名群（尾号 {room_peter[-8:]} · 近期提及 @alice(示例成员A) / 体积火）',
                         f'未命名群（尾号 {room_gong[-8:]} · 近期提及 示例成员B / skill）',
                         '只回我私聊，不发群',
                     ],
@@ -1124,43 +1262,43 @@ class FeiyuT3BridgeTests(unittest.TestCase):
         )
         captured_prompts = []
 
-        def fake_start_alice(_root, _pid, _prov, _model, _title, prompt, wait=True):
+        def fake_start_peter(_root, _pid, _prov, _model, _title, prompt, wait=True, options=None):
             captured_prompts.append(prompt)
-            return {'exit_code': 0, 'thread_id': 'th_alice', 'reply': ask_alice, 'waiting_for_answer': False}
+            return {'exit_code': 0, 'thread_id': 'th_peter', 'reply': ask_peter, 'waiting_for_answer': False}
 
         with t3_dispatch.db(self.root) as conn:
-            conn.execute("UPDATE t3_jobs SET state='launching', lease='l_p1' WHERE msgid=?", (cid_alice,))
-        with patch.object(t3_client, 'start_thread', side_effect=fake_start_alice), \
-             patch.object(t3_client, 'show_thread', return_value={'thread': {'link': 't3-thread://env/th_alice'}}), \
+            conn.execute("UPDATE t3_jobs SET state='launching', lease='l_p1' WHERE msgid=?", (cid_peter,))
+        with patch.object(t3_client, 'start_thread', side_effect=fake_start_peter), \
+             patch.object(t3_client, 'show_thread', return_value={'thread': {'link': 't3-thread://env/th_peter'}}), \
              patch.object(t3_dispatch, 'cli_call', side_effect=fake_cli):
-            t3_dispatch.run_job(self.root, cid_alice, lease='l_p1')
+            t3_dispatch.run_job(self.root, cid_peter, lease='l_p1')
         self.assertIn('@alice(示例成员A)', captured_prompts[0])
         self.assertIn('≤ 3 个候选群', captured_prompts[0])
 
         # Owner replies "A" -> clarification resumes the exact same thread
-        self.drop_msg('m_alice_ans', 'A')
+        self.drop_msg('m_peter_ans', 'A')
         work.reconcile(self.root)
         resume_reply = (
             '<<<FEIYU_JSON>>>\n'
             + json.dumps({
                 'action': 'COMPLETED',
                 'reason': '主人确认发往未命名群',
-                'target_group': {'chat_id': room_alice, 'chat_name': f'未命名群（尾号 {room_alice[-8:]}）', 'reason': '主人选定 A'},
+                'target_group': {'chat_id': room_peter, 'chat_name': f'未命名群（尾号 {room_peter[-8:]}）', 'reason': '主人选定 A'},
                 'final_answer': '体积火建议优先用 Raymarch 噪声切片替代高内存 VDB。',
             }, ensure_ascii=False)
             + '\n<<<END_FEIYU_JSON>>>'
         )
         with t3_dispatch.db(self.root) as conn:
-            conn.execute("UPDATE t3_jobs SET state='launching', lease='l_p2' WHERE msgid=?", (cid_alice,))
-        with patch.object(t3_client, 'send_message', return_value={'exit_code': 0, 'thread_id': 'th_alice', 'reply': resume_reply, 'waiting_for_answer': False}), \
-             patch.object(t3_client, 'show_thread', return_value={'thread': {'link': 't3-thread://env/th_alice'}}), \
+            conn.execute("UPDATE t3_jobs SET state='launching', lease='l_p2' WHERE msgid=?", (cid_peter,))
+        with patch.object(t3_client, 'send_message', return_value={'exit_code': 0, 'thread_id': 'th_peter', 'reply': resume_reply, 'waiting_for_answer': False}), \
+             patch.object(t3_client, 'show_thread', return_value={'thread': {'link': 't3-thread://env/th_peter'}}), \
              patch.object(t3_dispatch, 'cli_call', side_effect=fake_cli):
-            ok_p2 = t3_dispatch.run_job(self.root, cid_alice, lease='l_p2')
+            ok_p2 = t3_dispatch.run_job(self.root, cid_peter, lease='l_p2')
         self.assertTrue(ok_p2)
         work.sync_t3(self.root)
         with work.db(self.root) as c:
-            mf_p2 = json.loads(c.execute('SELECT frozen FROM cases WHERE id=?', (cid_alice,)).fetchone()['frozen'])['manifest']
-            self.assertEqual(mf_p2['target_group']['chat_id'], room_alice)
+            mf_p2 = json.loads(c.execute('SELECT frozen FROM cases WHERE id=?', (cid_peter,)).fetchone()['frozen'])['manifest']
+            self.assertEqual(mf_p2['target_group']['chat_id'], room_peter)
 
         # 4. Fail-closed safety invariant: hallucinated/unverified chat_id MUST NOT complete or send; forces <=3 ASK!
         with patch('wecom_cli.cli_call', side_effect=fake_cli):
@@ -1234,19 +1372,19 @@ class FeiyuT3BridgeTests(unittest.TestCase):
         import request_flow
 
         rooms = [
-            {'chat_id': f'wrk_fixture_group_07xxxx{i:02d}xxxxxxxxxx', 'chat_name': f'测试群{i:02d}', 'chat_type': 'group', 'last_msg_time': f'2026-11-21 10:{i:02d}:00'}
+            {'chat_id': f'wrk_fixture_room_{i:02d}xxxxxxxxxx', 'chat_name': f'测试群{i:02d}', 'chat_type': 'group', 'last_msg_time': f'2026-11-21 10:{i:02d}:00'}
             for i in range(1, 26)
         ]
         rooms[0]['chat_name'] = '角色动作联调群'
         rooms[1]['chat_name'] = 'AI测试群'
-        rooms[2]['chat_name'] = '交互系统优化群'
-        rooms[3]['chat_name'] = '音频功能沟通群'
+        rooms[2]['chat_name'] = '示例优化群'
+        rooms[3]['chat_name'] = '音频功能群'
         rooms[24]['chat_name'] = ''  # 25th group is unnamed with unique speaker clue!
         room_25 = rooms[24]['chat_id']
 
         fake_sessions = {
             'sessions': [
-                {'chat_id': CLI_OWNER, 'chat_name': '纪光宇', 'chat_type': 'single', 'last_msg_time': '2026-11-21 15:00:00'},
+                {'chat_id': CLI_OWNER, 'chat_name': '示例主人', 'chat_type': 'single', 'last_msg_time': '2026-11-21 15:00:00'},
                 *rooms,
             ]
         }
@@ -1296,9 +1434,9 @@ class FeiyuT3BridgeTests(unittest.TestCase):
         self.assertEqual(group_relay.parse_group_target('请处理F-ABCDEF后回复')['value'], 'F-ABCDEF')
 
         # 2. Clue redaction (full path + credentials exclude mentions too) & 25th-group ranking before cap
-        self.drop_msg('s25_ok', '@大肥鱼 @special_peer(阿特) 讨论暗黑地牢关卡', sender='U_PEER_0004', chat=room_25, chattype='group')
-        self.drop_msg('s25_path', '@大肥鱼 看下 C:\\Users\\alice\\top_secret.txt 里的东西', sender='U_PEER_0004', chat=room_25, chattype='group')
-        self.drop_msg('s25_cred', '@大肥鱼 @leak_user api_key=sk-1234567890abcdefg', sender='U_PEER_0004', chat=room_25, chattype='group')
+        self.drop_msg('s25_ok', '@大肥鱼 @special_peer(阿特) 讨论暗黑地牢关卡', sender='U_FIXTURE_0004', chat=room_25, chattype='group')
+        self.drop_msg('s25_path', '@大肥鱼 看下 C:\\Users\\alice\\top_secret.txt 里的东西', sender='U_FIXTURE_0004', chat=room_25, chattype='group')
+        self.drop_msg('s25_cred', '@大肥鱼 @leak_user api_key=sk-1234567890abcdefg', sender='U_FIXTURE_0004', chat=room_25, chattype='group')
         with patch('wecom_cli.cli_call', side_effect=fake_cli):
             work.reconcile(self.root)
             self.drop_msg('m_find25', '整理下关卡思路，发到阿特那个群')
@@ -1327,7 +1465,7 @@ class FeiyuT3BridgeTests(unittest.TestCase):
                 'questions': [{
                     'id': 'target_group',
                     'question': '请选择目标群：',
-                    'options': ['角色动作联调群', 'AI测试群', '交互系统优化群', '音频功能沟通群', '测试群05'],
+                    'options': ['角色动作联调群', 'AI测试群', '示例优化群', '音频功能群', '测试群05'],
                 }],
             }, ensure_ascii=False)
             + '\n<<<END_FEIYU_JSON>>>'
@@ -1570,7 +1708,7 @@ class FeiyuT3BridgeTests(unittest.TestCase):
         with work.db(self.root, True) as c:
             draft_d = group_relay.create_draft(
                 c, case_id=cid_y, bot_channel='feiyu', owner_chat=CLI_OWNER, owner_sender=CLI_OWNER,
-                target_chat_id='wrk_fixture_group_02xxxxxxxxxx', target_chat_name='AI测试群',
+                target_chat_id='wrk_fixture_group_01xxxxxxxxxx', target_chat_name='AI测试群',
                 body='无关的待发群草稿', state='pending_confirm', now=time.time(),
             )
             qid_z, _ = clarifications.open_question(
@@ -1731,7 +1869,7 @@ class FeiyuT3BridgeTests(unittest.TestCase):
         with work.db(self.root, True) as c:
             draft_other = group_relay.create_draft(
                 c, case_id=cid_other, bot_channel='private_bot', owner_chat=CLI_OWNER, owner_sender=CLI_OWNER,
-                target_chat_id='wrk_fixture_group_02xxxxxxxxxx', target_chat_name='AI测试群',
+                target_chat_id='wrk_fixture_group_01xxxxxxxxxx', target_chat_name='AI测试群',
                 body='无关待发草稿', state='pending_confirm', now=time.time(),
             )
             qid_other, _ = clarifications.open_question(
@@ -2273,10 +2411,10 @@ class FeiyuT3BridgeTests(unittest.TestCase):
         import group_relay
         import private_bot_control
 
-        room_id = 'wrk_fixture_group_08xxxxxx'
+        room_id = 'wrk_fixture_group_06xxxxxx'
         fake_sessions = {
             'sessions': [
-                {'chat_id': CLI_OWNER, 'chat_name': '纪光宇', 'chat_type': 'single', 'last_msg_time': '2026-11-22 17:00:00'},
+                {'chat_id': CLI_OWNER, 'chat_name': '示例主人', 'chat_type': 'single', 'last_msg_time': '2026-11-22 17:00:00'},
                 {'chat_id': room_id, 'chat_name': '战斗手感群', 'chat_type': 'group', 'last_msg_time': '2026-11-22 17:00:00'},
             ]
         }
@@ -2406,10 +2544,10 @@ class FeiyuT3BridgeTests(unittest.TestCase):
         import group_relay
         import private_bot_control
 
-        room_id = 'wrk_fixture_group_09xxxx'
+        room_id = 'wrk_fixture_group_07xxxx'
         fake_sessions = {
             'sessions': [
-                {'chat_id': CLI_OWNER, 'chat_name': '纪光宇', 'chat_type': 'single', 'last_msg_time': '2026-11-22 18:00:00'},
+                {'chat_id': CLI_OWNER, 'chat_name': '示例主人', 'chat_type': 'single', 'last_msg_time': '2026-11-22 18:00:00'},
                 {'chat_id': room_id, 'chat_name': '战斗手感群', 'chat_type': 'group', 'last_msg_time': '2026-11-22 18:00:00'},
             ]
         }
@@ -2513,10 +2651,10 @@ class FeiyuT3BridgeTests(unittest.TestCase):
         import private_bot_control
         import task_controls
 
-        room_id = 'wrk_fixture_group_02xxxxxxxxxx'
+        room_id = 'wrk_fixture_group_01xxxxxxxxxx'
         fake_sessions = {
             'sessions': [
-                {'chat_id': CLI_OWNER, 'chat_name': '纪光宇', 'chat_type': 'single', 'last_msg_time': '2026-11-23 13:00:00'},
+                {'chat_id': CLI_OWNER, 'chat_name': '示例主人', 'chat_type': 'single', 'last_msg_time': '2026-11-23 13:00:00'},
                 {'chat_id': room_id, 'chat_name': 'AI测试群', 'chat_type': 'group', 'last_msg_time': '2026-11-23 13:00:00'},
             ]
         }
@@ -2614,10 +2752,13 @@ class FeiyuT3BridgeTests(unittest.TestCase):
         with patch.object(private_bot_control, 'status', return_value={'configured': False, 'running': False, 'authenticated': False}):
             while chat_feedback.deliver_one(self.root, fake_cli):
                 pass
-        # Final answer goes ONLY to the original group!
+        # Final answer goes ONLY to the original group, carrying 7-char task ID and Agent ID!
         self.assertEqual(len(feiyu_sends), 1)
         self.assertEqual(feiyu_sends[0]['chat_id'], room_id)
-        self.assertEqual(feiyu_sends[0]['markdown']['content'], '已补发附件并修复，60fps 采样率已核对完成。')
+        self.assertEqual(
+            feiyu_sends[0]['markdown']['content'],
+            f'已补发附件并修复，60fps 采样率已核对完成。\n\n---\n任务编号：〔{tag}〕\nAgent ID：t3-grp-agent-1',
+        )
 
         # 4. Post-completion 【追加】 from 大肥鱼 private chat within 10 min -> clean append_final back to original group!
         feiyu_sends.clear()
@@ -2641,8 +2782,10 @@ class FeiyuT3BridgeTests(unittest.TestCase):
             while chat_feedback.deliver_one(self.root, fake_cli):
                 pass
         group_finals = [s['markdown']['content'] for s in feiyu_sends if s['chat_id'] == room_id]
-        self.assertEqual(group_finals, ['已补发附件并修复，60fps 采样率已核对，总时长 3 秒。'])
-        self.assertNotIn('会话ID', group_finals[0])
+        self.assertEqual(
+            group_finals,
+            [f'已补发附件并修复，60fps 采样率已核对，总时长 3 秒。\n\n---\n任务编号：〔{tag}〕\nAgent ID：t3-grp-agent-1'],
+        )
 
         # 5. PreGate clarification on a group task -> private card with 待启动, and quoting it with 【取消】 cancels silently!
         feiyu_sends.clear()
@@ -2670,6 +2813,186 @@ class FeiyuT3BridgeTests(unittest.TestCase):
         self.assertEqual(len([s for s in feiyu_sends if s['chat_id'] == CLI_OWNER]), 1)
         with work.db(self.root) as c:
             self.assertEqual(c.execute('SELECT category FROM cases WHERE id=?', (pre_cid,)).fetchone()[0], 'cancelled')
+
+    def test_p4_depot_paths_allowed_and_blocked_group_reply_alerts_owner_dm(self):
+        import private_bot_control
+
+        manifest = {'chatid': 'wrk_fixture_p4_test', 'members': []}
+        allowed_cases = [
+            '已核查 `//Example_Production/Example_Depot/...` 全库并打包脚本。',
+            '验收命令：`p4 sync -f //Example_Production/Example_Depot/Client/Projects/ExampleProject/Content/07_NPC/Enemy/ExampleNPC/AS_Test.uasset`',
+            '参考 `//depot/main/Engine/Source/Foo.cpp` 和 `//CustomDepot/Main/Bar.uasset#2`',
+            '执行 `p4 files //CustomStream/Main/Baz.uasset` 查看状态。',
+        ]
+        for sample in allowed_cases:
+            self.assertEqual(group_replies.public_body(sample, manifest, allow_web_links=True), sample)
+
+        blocked_cases = [
+            r'共享目录 \\Example_Production\Example_Depot\secret.txt',
+            '共享链接 smb://Example_Production/Example_Depot/secret.txt',
+            '协议相对地址 //127.0.0.1/private/a',
+            '内部文档 //doc.weixin.qq.com/doc/secret',
+            '本地主机 //localhost/share/file.txt',
+            '未知网络共享 //fileserver/share/secret.txt',
+            '泄露凭据 //Example_Production/Example_Depot/cfg?password=real_secret_value',
+        ]
+        for sample in blocked_cases:
+            with self.assertRaises(ValueError, msg=f'should block: {sample}'):
+                group_replies.public_body(sample, manifest, allow_web_links=True)
+
+        # End-to-end: group T3 answer containing an unverified smb:// path must NOT be silently swallowed;
+        # it transitions group_final -> needs_public_review AND alerts the owner in Feiyu DM.
+        room_id = 'wrk_fixture_p4_alert'
+        fake_sessions = {
+            'sessions': [
+                {'chat_id': CLI_OWNER, 'chat_name': '示例主人', 'chat_type': 'single', 'last_msg_time': '2026-11-23 19:20:00'},
+                {'chat_id': room_id, 'chat_name': 'P4版本排查群', 'chat_type': 'group', 'last_msg_time': '2026-11-23 19:20:00'},
+            ]
+        }
+        feiyu_sends = []
+
+        def fake_cli(args):
+            if args[:2] == ['identity', 'whoami']:
+                return {'extra_identity_context': f'授权真人用户身份：\nID：{CLI_OWNER}\n'}
+            if args[:4] == ['message', 'aibot', 'sessions', 'list']:
+                return fake_sessions
+            if args[:3] == ['message', 'aibot', 'send']:
+                payload = json.loads(args[4])
+                feiyu_sends.append(payload)
+                return {'success': True, 'errcode': 0, 'req_id': f'f_{len(feiyu_sends)}'}
+            raise AssertionError(f'unexpected cli call: {args}')
+
+        # Case A: P4 depot path answer goes straight to the group cleanly
+        self.drop_msg('grp_p4_ok', '@大肥鱼 帮我检查 P4 路径', sender=CLI_OWNER, chat=room_id, chattype='group')
+        work.reconcile(self.root)
+        ok_cid = work.key('grp_p4_ok')
+        p4_answer = '已核查 `//Example_Production/Example_Depot/...` 全库，249 条路径可安全清理。'
+        ok_dir = Path(self.root) / f'test_p4_ok_{ok_cid[-7:]}'
+        ok_dir.mkdir(parents=True, exist_ok=True)
+        (ok_dir / 'result.txt').write_text(p4_answer, encoding='utf-8')
+        ok_hash = hashlib.sha256(p4_answer.encode('utf-8')).hexdigest()
+        (ok_dir / 'completion.json').write_text(
+            json.dumps({'case_id': ok_cid, 'result_hash': ok_hash, 't3_thread_id': 'th_p4_ok'}),
+            encoding='utf-8',
+        )
+        t3_dispatch.update_state(self.root, ok_cid, 'completed', t3_thread_id='th_p4_ok')
+        with t3_dispatch.db(self.root) as conn:
+            conn.execute("UPDATE t3_jobs SET state='completed', workspace=?, result_hash=? WHERE msgid=?", (str(ok_dir), ok_hash, ok_cid))
+        work.sync_t3(self.root)
+        with patch.object(private_bot_control, 'status', return_value={'configured': False, 'running': False, 'authenticated': False}):
+            while chat_feedback.deliver_one(self.root, fake_cli):
+                pass
+        group_msgs = [s['markdown']['content'] for s in feiyu_sends if s['chat_id'] == room_id]
+        self.assertTrue(any(p4_answer in m for m in group_msgs))
+
+        # Case B: Blocked smb:// answer triggers needs_public_review + owner DM alert (never sent to group)
+        feiyu_sends.clear()
+        self.drop_msg('grp_smb_blk', '@大肥鱼 发一下内网地址', sender=CLI_OWNER, chat=room_id, chattype='group')
+        work.reconcile(self.root)
+        blk_cid = work.key('grp_smb_blk')
+        blk_tag = blk_cid[-7:]
+        blk_answer = '文件放在 smb://share.example/private/drop.zip 里。'
+        blk_dir = Path(self.root) / f'test_smb_blk_{blk_tag}'
+        blk_dir.mkdir(parents=True, exist_ok=True)
+        (blk_dir / 'result.txt').write_text(blk_answer, encoding='utf-8')
+        blk_hash = hashlib.sha256(blk_answer.encode('utf-8')).hexdigest()
+        (blk_dir / 'completion.json').write_text(
+            json.dumps({'case_id': blk_cid, 'result_hash': blk_hash, 't3_thread_id': 'th_smb_blk'}),
+            encoding='utf-8',
+        )
+        t3_dispatch.update_state(self.root, blk_cid, 'completed', t3_thread_id='th_smb_blk')
+        with t3_dispatch.db(self.root) as conn:
+            conn.execute("UPDATE t3_jobs SET state='completed', workspace=?, result_hash=? WHERE msgid=?", (str(blk_dir), blk_hash, blk_cid))
+        work.sync_t3(self.root)
+        with patch.object(private_bot_control, 'status', return_value={'configured': False, 'running': False, 'authenticated': False}):
+            while chat_feedback.deliver_one(self.root, fake_cli):
+                pass
+        # Original group only gets intake ack (not the blocked answer)
+        self.assertFalse(any(blk_answer in s['markdown']['content'] for s in feiyu_sends if s['chat_id'] == room_id))
+        dm_alerts = [s['markdown']['content'] for s in feiyu_sends if s['chat_id'] == CLI_OWNER]
+        self.assertEqual(len(dm_alerts), 1)
+        self.assertIn(f'群答复已拦截〔{blk_tag}〕', dm_alerts[0])
+        self.assertIn('来源群：P4版本排查群', dm_alerts[0])
+        self.assertIn('Agent ID：th_smb_blk', dm_alerts[0])
+        self.assertIn('group_public_link_not_verified', dm_alerts[0])
+        with work.db(self.root) as c:
+            st = c.execute("SELECT state, detail FROM chat_receipts WHERE case_id=? AND phase=?", (blk_cid, group_replies.PHASE)).fetchone()
+            self.assertEqual((st['state'], st['detail']), ('needs_public_review', 'group_public_link_not_verified'))
+            alert_row = c.execute("SELECT reason FROM feedback_alerts WHERE case_id=? AND phase=?", (blk_cid, group_replies.PHASE)).fetchone()
+            self.assertEqual(alert_row['reason'], 'group_public_link_not_verified')
+
+    def test_group_style_prompt_long_truncation_and_quote_followup_linking(self):
+        import private_bot_control
+
+        room_id = 'wrk_fixture_group_08xxxx'
+        fake_sessions = {
+            'sessions': [
+                {'chat_id': CLI_OWNER, 'chat_name': '示例主人', 'chat_type': 'single', 'last_msg_time': '2026-11-24 11:00:00'},
+                {'chat_id': room_id, 'chat_name': '测试群', 'chat_type': 'group', 'last_msg_time': '2026-11-24 11:00:00'},
+            ]
+        }
+        feiyu_sends = []
+
+        def fake_cli(args):
+            if args[:2] == ['identity', 'whoami']:
+                return {'extra_identity_context': f'授权真人用户身份：\nID：{CLI_OWNER}\n'}
+            if args[:4] == ['message', 'aibot', 'sessions', 'list']:
+                return fake_sessions
+            if args[:3] == ['message', 'aibot', 'send']:
+                payload = json.loads(args[4])
+                feiyu_sends.append(payload)
+                return {'success': True, 'errcode': 0, 'req_id': f'f_{len(feiyu_sends)}'}
+            raise AssertionError(f'unexpected cli call: {args}')
+
+        # 1. Group prompt includes style guidance + ID notice; private prompt does not.
+        self.drop_msg('grp_style_1', '@大肥鱼 告诉我他该怎么做才能重新烘焙碰撞', sender=CLI_OWNER, chat=room_id, chattype='group')
+        self.drop_msg('priv_style_1', '告诉我他该怎么做才能重新烘焙碰撞', sender=CLI_OWNER, chat=CLI_OWNER, chattype='single', bot_channel='private_bot')
+        work.reconcile(self.root)
+        grp_cid = work.key('grp_style_1')
+        priv_cid = work.key('priv_style_1')
+        with work.db(self.root) as c:
+            grp_ctx = json.loads(c.execute('SELECT frozen FROM cases WHERE id=?', (grp_cid,)).fetchone()[0])
+            priv_ctx = json.loads(c.execute('SELECT frozen FROM cases WHERE id=?', (priv_cid,)).fetchone()[0])
+        grp_prompt = ambiguity_gate.build_triage_prompt(Path(self.root), grp_ctx, {'provider': 'antigravity', 'model': 'gemini-4-neon', 'effort': 'xhigh'})
+        priv_prompt = ambiguity_gate.build_triage_prompt(Path(self.root), priv_ctx, {'provider': 'antigravity', 'model': 'gemini-4-neon', 'effort': 'xhigh'})
+        self.assertIn('群内回复文风与表达规范', grp_prompt)
+        self.assertIn('不做防御性说明', grp_prompt)
+        self.assertIn('7 位任务编号', grp_prompt)
+        self.assertNotIn('群内回复文风与表达规范', priv_prompt)
+
+        # 2. Long group answer preserves 7-char task ID + Agent ID footer after truncation.
+        long_answer = '步骤说明-' * 4000
+        work_dir = Path(self.root) / f'test_grp_long_{grp_cid[-7:]}'
+        work_dir.mkdir(parents=True, exist_ok=True)
+        (work_dir / 'result.txt').write_text(long_answer, encoding='utf-8')
+        rhash = hashlib.sha256(long_answer.encode('utf-8')).hexdigest()
+        (work_dir / 'completion.json').write_text(
+            json.dumps({'case_id': grp_cid, 'result_hash': rhash, 't3_thread_id': 'mcp:grp-long-thread'}),
+            encoding='utf-8',
+        )
+        t3_dispatch.update_state(self.root, grp_cid, 'completed', t3_thread_id='mcp:grp-long-thread')
+        with t3_dispatch.db(self.root) as conn:
+            conn.execute("UPDATE t3_jobs SET state='completed', workspace=?, result_hash=? WHERE msgid=?", (str(work_dir), rhash, grp_cid))
+        work.sync_t3(self.root)
+        with patch.object(private_bot_control, 'status', return_value={'configured': False, 'running': False, 'authenticated': False}):
+            while chat_feedback.deliver_one(self.root, fake_cli):
+                pass
+        grp_msg = next(s['markdown']['content'] for s in feiyu_sends if s['chat_id'] == room_id and '步骤说明-' in s['markdown']['content'])
+        self.assertLessEqual(len(grp_msg.encode('utf-8')), 20480)
+        self.assertIn(f'任务编号：〔{grp_cid[-7:]}〕', grp_msg)
+        self.assertIn('Agent ID：mcp:grp-long-thread', grp_msg)
+
+        # 3. Quoting that group reply later in the group links `related` automatically!
+        self.drop_msg(
+            'grp_quote_follow', '@大肥鱼 再展开讲一下第二步的原因',
+            sender=CLI_OWNER, chat=room_id, chattype='group',
+            quotes=[grp_msg],
+        )
+        work.reconcile(self.root)
+        follow_cid = work.key('grp_quote_follow')
+        with work.db(self.root) as c:
+            rel = json.loads(c.execute('SELECT related FROM cases WHERE id=?', (follow_cid,)).fetchone()[0])
+        self.assertEqual(rel, [grp_cid])
 
 
 if __name__ == '__main__':

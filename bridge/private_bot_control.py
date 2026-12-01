@@ -110,7 +110,26 @@ def send_markdown(root, chatid, text, *, timeout=25.0):
     return _send_ipc(root, {'kind': 'markdown', 'chatid': str(chatid), 'text': str(text)}, timeout=timeout)
 
 
-def ask_owner(root, thread_id, text, *, title='', chatid='', dry_run=False, timeout=25.0):
+def ask_owner(root, thread_id, text, *, title='', chatid='', dry_run=False, timeout=25.0,
+              attach=(), checkpoint=False, options=()):
+    import agent_relay
+    if attach or options or checkpoint:
+        from identity import resolve
+        target = owner_ws_userid(root)
+        if (chatid and chatid != target) or not resolve(root, target)['is_owner']:
+            return {'success': False, 'errmsg': '断点与附件仅可发往主人私聊。'}
+        if not agent_relay.valid_thread_id(thread_id) or not str(text or '').strip():
+            return {'success': False, 'errmsg': '需要有效的 threadId 和正文。'}
+        return agent_relay.send_checkpoint(
+            text, attach, options, checkpoint, dry_run,
+            lambda body, choices: _ask_owner(root, thread_id, body, title=title, chatid=target, options=choices,
+                                             dry_run=dry_run, timeout=timeout),
+            lambda path, kind: send_file(root, target, path, media_type=kind),
+        )
+    return _ask_owner(root, thread_id, text, title=title, chatid=chatid, dry_run=dry_run, timeout=timeout)
+
+
+def _ask_owner(root, thread_id, text, *, title='', chatid='', dry_run=False, options=(), timeout=25.0):
     """Send an Agent-initiated message to the owner via Claude with embedded threadId/session code.
 
     Automatically appends `—— 来自 Agent〔A-XXXX〕... threadId: <id>` and registers the outbound
@@ -118,73 +137,52 @@ def ask_owner(root, thread_id, text, *, title='', chatid='', dry_run=False, time
     originating T3 thread.
     """
     import agent_relay
-    from business_queue import db
 
     root = Path(root)
-    tid = str(thread_id or '').strip()
-    if not agent_relay.valid_thread_id(tid):
-        return {'success': False, 'errcode': -10, 'errmsg': 'invalid_thread_id'}
-    body_text = str(text or '').strip()
-    if not body_text:
-        return {'success': False, 'errcode': -11, 'errmsg': 'empty_text'}
-
     target = str(chatid or '').strip() or owner_ws_userid(root)
-    clean_t = agent_relay.clean_title(title)
+    ok, prep = agent_relay.prepare_outbound_ask(
+        root, thread_id, text, title=title, dry_run=dry_run,
+    )
+    if not ok:
+        return prep
     if dry_run:
-        code = agent_relay.derive_session_code(tid)
-        if (root / 'business.sqlite3').is_file():
-            try:
-                with db(root) as c:
-                    if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_outbound_asks'").fetchone():
-                        row = c.execute(
-                            'SELECT session_code FROM agent_outbound_asks WHERE thread_id=? ORDER BY id DESC LIMIT 1',
-                            (tid,),
-                        ).fetchone()
-                        if row and row['session_code']:
-                            code = row['session_code'].upper()
-            except Exception:
-                pass
-        full_text, footer = agent_relay.decorate_message(body_text, code, tid, title=clean_t)
         return {
             'success': True,
             'dry_run': True,
             'errcode': 0,
             'errmsg': 'dry_run',
             'chatid': target,
-            'session_code': code,
-            'thread_id': tid,
-            'title': clean_t,
-            'footer': footer,
-            'text': full_text,
+            'session_code': prep['session_code'],
+            'thread_id': prep['thread_id'],
+            'title': prep['title'],
+            'footer': prep['footer'],
+            'text': prep['full_text'],
             'registered': False,
         }
 
-    with db(root, True) as c:
-        code = agent_relay.allocate_session_code(c, tid)
-    full_text, footer = agent_relay.decorate_message(body_text, code, tid, title=clean_t)
-    res = send_markdown(root, target, full_text, timeout=timeout)
+    res = send_markdown(root, target, prep['full_text'], timeout=timeout)
     registered = False
     if res.get('success') or res.get('errcode') == -3:
         agent_relay.register_ask(
             root,
-            thread_id=tid,
-            body=full_text,
+            thread_id=prep['thread_id'],
+            body=prep['full_text'],
             chatid=target,
-            session_code=code,
-            title=clean_t,
+            session_code=prep['session_code'],
+            title=prep['title'],
             req_id=res.get('req_id'),
             ws_req_id=res.get('ws_req_id'),
             msgid=res.get('msgid'),
-            bot_channel='private_bot',
+            bot_channel='private_bot', options=options,
         )
         registered = True
     return {
         **res,
         'chatid': target,
-        'session_code': code,
-        'thread_id': tid,
-        'title': clean_t,
-        'footer': footer,
+        'session_code': prep['session_code'],
+        'thread_id': prep['thread_id'],
+        'title': prep['title'],
+        'footer': prep['footer'],
         'registered': registered,
     }
 
@@ -281,31 +279,23 @@ def run_worker(root=ROOT):
     return 1
 
 
-def _read_cli_text(args):
-    if getattr(args, 'text_file', ''):
-        return Path(args.text_file).read_text(encoding='utf-8-sig')
-    if getattr(args, 'stdin', False) or args.text == '-':
-        if sys.stdin is None:
-            return ''
-        try:
-            sys.stdin.reconfigure(encoding='utf-8')
-        except Exception:
-            pass
-        return sys.stdin.read()
-    return args.text or ''
-
-
 def main():
     if sys.stdout is not None:
         sys.stdout.reconfigure(encoding='utf-8')
+    import agent_relay
+
     p = argparse.ArgumentParser()
-    p.add_argument('action', choices=['start', 'status', 'stop', 'worker', 'send', 'ask'])
+    p.add_argument('action', choices=['start', 'status', 'stop', 'worker', 'send', 'ask', 'send-file'])
     p.add_argument('--root', default=str(ROOT))
     p.add_argument('--chatid', default='')
     p.add_argument('--text', default='')
     p.add_argument('--text-file', default='')
     p.add_argument('--stdin', action='store_true')
     p.add_argument('--thread-id', default='')
+    p.add_argument('--no-thread-id', action='store_true')
+    p.add_argument('--attach', action='append', default=[], metavar='PATH')
+    p.add_argument('--checkpoint', action='store_true')
+    p.add_argument('--option', action='append', default=[], metavar='LABEL')
     p.add_argument('--title', default='')
     p.add_argument('--dry-run', action='store_true')
     args = p.parse_args()
@@ -326,31 +316,46 @@ def main():
             res = stop(root)
             print(json.dumps(res, ensure_ascii=False))
             return 0 if res.get('stopped') else 1
+        if args.action == 'send-file':
+            from identity import resolve
+            target = owner_ws_userid(root)
+            if not args.attach or (args.chatid and args.chatid != target) or not resolve(root, target)['is_owner']:
+                p.error('send-file 需要 --attach PATH，且只支持主人私聊')
+            res = agent_relay.send_checkpoint('', args.attach, [], False, args.dry_run,
+                                              lambda *_: {'success': True},
+                                              lambda path, kind: send_file(root, target, path, media_type=kind))
+            print(json.dumps(res, ensure_ascii=False))
+            return 0 if res.get('success') else 1
         if args.action == 'ask':
-            text = _read_cli_text(args)
+            text = agent_relay.read_cli_text(args)
+            tid = agent_relay.resolve_thread_id(args.thread_id, allow_env=not args.no_thread_id)
             res = ask_owner(
                 root,
-                args.thread_id,
+                tid,
                 text,
                 title=args.title,
                 chatid=args.chatid or owner_ws_userid(root),
-                dry_run=args.dry_run,
+                dry_run=args.dry_run, attach=args.attach, checkpoint=args.checkpoint, options=args.option,
             )
             print(json.dumps(res, ensure_ascii=False))
             return 0 if res.get('success') else 1
         if args.action == 'send':
-            text = _read_cli_text(args)
-            if args.thread_id:
+            text = agent_relay.read_cli_text(args)
+            target = args.chatid or owner_ws_userid(root)
+            tid = ''
+            if target == owner_ws_userid(root):
+                tid = agent_relay.resolve_thread_id(args.thread_id, allow_env=not args.no_thread_id)
+            if tid:
                 res = ask_owner(
                     root,
-                    args.thread_id,
+                    tid,
                     text,
                     title=args.title,
-                    chatid=args.chatid or owner_ws_userid(root),
+                    chatid=target,
                     dry_run=args.dry_run,
                 )
             else:
-                res = send_markdown(root, args.chatid or owner_ws_userid(root), text)
+                res = send_markdown(root, target, text)
             print(json.dumps(res, ensure_ascii=False))
             return 0 if res.get('success') else 1
         print(json.dumps(status(root), ensure_ascii=False))

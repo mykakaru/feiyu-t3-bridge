@@ -114,10 +114,14 @@ def sweep(c,root,now=None):
         columns={r[1] for r in c.execute('PRAGMA expiry_native.table_info(jobs)')}
         if {'msgid','kind','state','status','updated',*START_FIELDS}<=columns:
             clean=' AND '.join("COALESCE("+k+",'') IN ('',0)" for k in START_FIELDS)
-            c.execute("""UPDATE expiry_native.jobs SET state='expired',status='expired',updated=?
+            if c.execute("""SELECT 1 FROM expiry_native.jobs
                 WHERE state='queued' AND kind='business' AND msgid IN
-                (SELECT case_id FROM observations WHERE source=?) AND """+clean,
-                (datetime.fromtimestamp(now,timezone.utc).isoformat(),AUDIT))
+                (SELECT case_id FROM observations WHERE source=?) AND """+clean+""" LIMIT 1""",
+                (AUDIT,)).fetchone():
+                c.execute("""UPDATE expiry_native.jobs SET state='expired',status='expired',updated=?
+                    WHERE state='queued' AND kind='business' AND msgid IN
+                    (SELECT case_id FROM observations WHERE source=?) AND """+clean,
+                    (datetime.fromtimestamp(now,timezone.utc).isoformat(),AUDIT))
     return count
 
 

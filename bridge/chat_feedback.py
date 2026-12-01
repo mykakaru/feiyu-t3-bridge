@@ -77,7 +77,7 @@ def enroll(c, root, cid, item, epoch):
                   [(cid,'first','ready',epoch),(cid,'final','waiting',epoch)])
 
 def managed(c,cid):
-    return bool(c.execute("SELECT 1 FROM chat_receipts WHERE case_id=? AND phase NOT GLOB 'progress:*' AND phase NOT IN (?,?,?,?,?,?,?) LIMIT 1",
+    return bool(c.execute("SELECT 1 FROM chat_receipts WHERE case_id=? AND phase NOT GLOB 'progress:*' AND phase NOT GLOB 'group_review_alert:*' AND phase NOT IN (?,?,?,?,?,?,?) LIMIT 1",
         (cid,group_replies.PHASE,group_replies.FIRST,replies.INTAKE,replies.RESOLVED,flow.ACK,*flow.REVIEW_NOTICES)).fetchone())
 
 def verified_owner(root,case):
@@ -115,9 +115,9 @@ def final_text(c,cid):
         parts.append(prefix+body)
     return '\n\n'.join(parts)
 
-def _session_footer_from_job(job):
+def _session_id_lines(job, *, primary_label='会话ID', relay_label='转发会话ID', child_label='子Agent会话ID'):
     if not job:
-        return ''
+        return []
     keys = set(job.keys()) if hasattr(job, 'keys') else set()
     tid = (job['t3_thread_id'] or '').strip() if 't3_thread_id' in keys else ''
     route = (job['route_kind'] or '').strip() if 'route_kind' in keys else ''
@@ -136,15 +136,20 @@ def _session_footer_from_job(job):
                         child_ids.append(cid)
     lines = []
     if route == 'explicit_passthrough' and child_ids:
-        lines.append(f'会话ID：{child_ids[0]}')
+        lines.append(f'{primary_label}：{child_ids[0]}')
         if tid:
-            lines.append(f'转发会话ID：{tid}')
+            lines.append(f'{relay_label}：{tid}')
     elif tid:
-        lines.append(f'会话ID：{tid}')
+        lines.append(f'{primary_label}：{tid}')
         if child_ids:
-            lines.append('子Agent会话ID：' + '、'.join(child_ids))
+            lines.append(f'{child_label}：' + '、'.join(child_ids))
     elif child_ids:
-        lines.append(f'会话ID：{child_ids[0]}')
+        lines.append(f'{primary_label}：{child_ids[0]}')
+    return lines
+
+
+def _session_footer_from_job(job):
+    lines = _session_id_lines(job)
     if not lines:
         return ''
     return '\n\n---\n' + '\n'.join(lines)
@@ -157,6 +162,37 @@ def _completion_session_footer(c, root, cid):
 def format_session_footer_for_case(root, cid):
     with db(root) as c:
         return _completion_session_footer(c, root, cid)
+
+
+GROUP_FOOTER_RE = re.compile(
+    r'\n\n---\n任务编号[：:]〔[0-9a-f]{7}〕(?:\n(?:Agent ID|转发Agent ID|子Agent ID)[：:][^\n]+)*$',
+    re.I,
+)
+
+
+def group_session_footer(c, root, cid):
+    job = _progress_job(c, root, cid)
+    lines = [f'任务编号：〔{cid[-7:]}〕']
+    lines.extend(_session_id_lines(
+        job,
+        primary_label='Agent ID',
+        relay_label='转发Agent ID',
+        child_label='子Agent ID',
+    ))
+    return '\n\n---\n' + '\n'.join(lines)
+
+
+def append_group_footer(c, root, cid, text, *, limit=20480):
+    body = str(text or '').rstrip()
+    footer = group_session_footer(c, root, cid)
+    if body.endswith(footer):
+        return truncate_wecom_markdown(body, footer=footer, limit=limit)
+    return truncate_wecom_markdown(body + footer, footer=footer, limit=limit)
+
+
+def _split_group_footer(text):
+    m = GROUP_FOOTER_RE.search(text or '')
+    return m.group(0) if m else ''
 
 
 def truncate_wecom_markdown(text, *, footer='', limit=20480, notice='\n（节选，完整结果可在大肥鱼面板查看。）'):
@@ -427,7 +463,7 @@ def prepared_group_result(root, cid, phase, target, text, call, attempt):
             root, cid, target, text, remaining,
             legacy_media_call if previous else call, authorized,
         )
-    text = truncate_wecom_markdown(text)
+    text = truncate_wecom_markdown(text, footer=_split_group_footer(text))
     if not authorized():
         raise ValueError('group_binding_changed')
     digest = sha256(text.encode()).hexdigest()
@@ -512,13 +548,16 @@ def _format_colleague_push(payload_json, call):
     return '\n'.join(lines)
 
 
-def _private_bot_send_files(root, cid, target, text, refs, pb_send_file):
+def _private_bot_send_files(root, cid, target, text, refs, pb_send_file, *, checkpoint=False, authorized=None):
     """Send verified outputs/ files over the dedicated API-mode Private Bot WebSocket."""
     from tempfile import TemporaryDirectory
     import os
 
-    text = private_files.plain_source_citations(text)
-    remaining = private_files.references(text)
+    if checkpoint:
+        remaining = refs
+    else:
+        text = private_files.plain_source_citations(text)
+        remaining = private_files.references(text)
     if not remaining:
         with db(root) as c:
             footer = _completion_session_footer(c, root, cid)
@@ -527,7 +566,12 @@ def _private_bot_send_files(root, cid, target, text, refs, pb_send_file):
     pos = 0
     delivered = {}
     errors = []
-    work = private_files.workspace(root, cid)
+    try:
+        work = private_files.workspace(root, cid)
+    except private_files.FileIssue as exc:
+        if checkpoint:
+            return text + '\n附件未交付：' + str(exc), False
+        raise
     for start, end, dest in remaining:
         parts.append(text[pos:start])
         try:
@@ -578,6 +622,9 @@ def _private_bot_send_files(root, cid, target, text, refs, pb_send_file):
                     resp = None
                     final_state = 'unknown'
                     for attempt in range(3):
+                        if authorized and not authorized():
+                            final_state = 'pre_send_failed'
+                            break
                         resp = pb_send_file(root, target, send_path, media_type=mtype)
                         if isinstance(resp, dict) and resp.get('success') is True and resp.get('errcode', 0) == 0:
                             final_state = 'accepted'
@@ -625,13 +672,54 @@ def _private_bot_send_files(root, cid, target, text, refs, pb_send_file):
         pos = end
     parts.append(text[pos:])
     result = ''.join(parts)
-    with db(root) as c:
-        footer = _completion_session_footer(c, root, cid)
+    footer = ''
+    if not checkpoint:
+        with db(root) as c:
+            footer = _completion_session_footer(c, root, cid)
     result = truncate_wecom_markdown(result, footer=footer)
     if errors:
         notice = f'事项〔{cid[-7:]}〕部分附件交付未完成：' + '；'.join(dict.fromkeys(errors))
-        return notice + '\n\n' + result, False
+        return (result + '\n\n' + notice if checkpoint else notice + '\n\n' + result), False
     return result, True
+
+
+GROUP_REVIEW_ALERT_PREFIX = 'group_review_alert:'
+_GROUP_REVIEW_REASONS = {
+    'group_public_link_not_verified': '正文包含未核验的外部/网络路径链接（group_public_link_not_verified）',
+    'group_public_answer_contains_protected_data_or_invalid_size': '正文触发敏感凭据校验或超出企微 20KB 字节上限（group_public_answer_contains_protected_data_or_invalid_size）',
+    'group_public_answer_required': '答复格式不符合群公开正文要求（group_public_answer_required）',
+    'group_sender_or_audience_changed': '群发言人或目标群绑定发生变化（group_sender_or_audience_changed）',
+}
+
+
+def queue_group_review_alert(c, root, cid, phase_key, reason):
+    """Record a blocked group reply alert and queue a Feiyu owner DM so it is never silently swallowed."""
+    reason_str = str(reason or 'unknown')
+    flow.alert(c, cid, phase_key, reason_str)
+    tag = cid[-7:]
+    desc = _GROUP_REVIEW_REASONS.get(reason_str, f'触发群公开发送拦截（{reason_str}）')
+    body = '\n'.join([
+        f'群答复已拦截〔{tag}〕（未发往原群）',
+        f'原因：{desc}',
+        '说明：T3 已执行完成且结果已落盘，但因命中群发送安全门禁被拦截。请在大肥鱼面板或原 T3 线程核对结果后，再决定是否通过【直发群】补发。',
+    ])
+    c.execute(
+        "INSERT OR IGNORE INTO chat_receipts(case_id,phase,state,due,body) VALUES(?,?,'ready',?,?)",
+        (cid, GROUP_REVIEW_ALERT_PREFIX + str(phase_key), time.time(), body),
+    )
+
+
+def _format_group_review_alert(root, cid, group_chat, text, call):
+    import clarifications
+    import group_relay
+
+    tid = None
+    with db(root) as c:
+        job = _progress_job(c, root, cid)
+        if job and job['t3_thread_id']:
+            tid = job['t3_thread_id']
+    gname = group_relay.group_display_name(group_chat, call=call) if group_chat else '原群'
+    return clarifications.render_group_private_notice(text, case_id=cid, group_name=gname, thread_id=tid)
 
 
 def _format_group_private_clarify(root, cid, phase, group_chat, text, call):
@@ -651,6 +739,28 @@ def _format_group_private_clarify(root, cid, phase, group_chat, text, call):
                 tid = job['t3_thread_id']
     gname = group_relay.group_display_name(group_chat, call=call) if group_chat else '原群'
     return clarifications.render_group_private_notice(text, case_id=cid, group_name=gname, thread_id=tid)
+
+
+def _checkpoint_refs(root, cid, text):
+    refs = private_files.references(text)
+    if not refs:
+        return []
+    try:
+        work = private_files.workspace(root, cid)
+    except private_files.FileIssue:
+        work = None
+    result = []
+    for ref in refs:
+        dest = ref[2]
+        if dest.replace('\\', '/').lower().startswith('outputs/'):
+            result.append(ref)
+        elif work:
+            try:
+                if private_files.bound_path(work, dest).is_relative_to(work / 'outputs'):
+                    result.append(ref)
+            except private_files.FileIssue:
+                pass
+    return result
 
 
 def deliver_one(root, call, visible_group=None, reply_authorized=None, *, first_only=None):
@@ -691,9 +801,10 @@ def deliver_one(root, call, visible_group=None, reply_authorized=None, *, first_
         is_clarify=phase.startswith(('clarify:','clarify_ack:','clarify_remind:','clarify_park:'))
         is_append_final=phase.startswith('append_final:')
         is_group_private_clarify=bool(is_clarify and planned and planned['origin_kind']=='group')
+        is_group_review_alert=phase.startswith(GROUP_REVIEW_ALERT_PREFIX)
         group=(phase in (group_replies.PHASE,group_replies.FIRST,replies.INTAKE,replies.RESOLVED,flow.ACK,*flow.REVIEW_NOTICES)
                or (is_append_final and bool(planned and planned['origin_kind']=='group' and planned['destination']!='owner_private')))
-        if is_group_private_clarify:
+        if is_group_private_clarify or is_group_review_alert:
             bot_channel='feiyu'
         allow_group_files = bool(
             not is_colleague_push
@@ -857,10 +968,10 @@ def deliver_one(root, call, visible_group=None, reply_authorized=None, *, first_
                 if is_group_relay and relay_draft:
                     c.execute("UPDATE group_drafts SET state='rejected',updated_at=?,detail=? WHERE draft_id=?",(now,error,relay_draft['draft_id']))
             return True
-    elif not (is_colleague_push or is_progress or is_group_private_clarify) and (not enabled(root) or not (private_override or verified_owner(root,row))):
+    elif not (is_colleague_push or is_progress or is_group_private_clarify or is_group_review_alert) and (not enabled(root) or not (private_override or verified_owner(root,row))):
         with db(root,True) as c:c.execute("UPDATE chat_receipts SET state='disabled',finished=? WHERE case_id=? AND state IN ('ready','waiting')",(now,cid))
         return True
-    elif (is_colleague_push or is_group_private_clarify) and not enabled(root):
+    elif (is_colleague_push or is_group_private_clarify or is_group_review_alert) and not enabled(root):
         with db(root,True) as c:c.execute("UPDATE chat_receipts SET state='disabled',finished=? WHERE case_id=? AND phase=? AND state='ready'",(now,cid,phase))
         return True
 
@@ -879,6 +990,8 @@ def deliver_one(root, call, visible_group=None, reply_authorized=None, *, first_
                 text=_format_colleague_push(text,call)
             elif is_group_private_clarify:
                 text=_format_group_private_clarify(root,cid,phase,row['chat'],text,call)
+            elif is_group_review_alert:
+                text=_format_group_review_alert(root,cid,row['chat'],text,call)
     except Exception as exc:
         attempts=row['preflights']+1
         with db(root,True) as c:
@@ -917,7 +1030,7 @@ def deliver_one(root, call, visible_group=None, reply_authorized=None, *, first_
             error=publication_error(c)
         elif is_colleague_push:
             error=None if enabled(root) else 'bridge_disabled'
-        elif is_group_private_clarify:
+        elif is_group_private_clarify or is_group_review_alert:
             orig_item=group_replies.original(c,cid,row['chat'])
             error=None if (enabled(root) and group_replies.owner_mention(root,orig_item)) else 'owner_binding_changed'
         else:
@@ -952,7 +1065,33 @@ def deliver_one(root, call, visible_group=None, reply_authorized=None, *, first_
     outcome,detail='unknown','unconfirmed_send'
     try:
         files_ok = True
-        if phase == 'final' and not group and not private_override and not desktop and not (planned and planned['destination'] in ('cross_group_draft','cross_group_direct')):
+        if phase.startswith('clarify:') and not group:
+            refs = _checkpoint_refs(root, cid, text)
+            if refs:
+                def authorized():
+                    with db(root) as conn:
+                        active = conn.execute("""SELECT 1 FROM clarifications q JOIN chat_receipts r ON r.case_id=q.case_id
+                            WHERE q.case_id=? AND q.qid=? AND q.state='open' AND r.phase=? AND r.state='sending'""",
+                            (cid, phase.split(':', 1)[1], phase)).fetchone()
+                        if not active or not enabled(root):
+                            return False
+                        if is_group_private_clarify:
+                            return group_replies.owner_mention(root, group_replies.original(conn, cid, row['chat']))
+                        return verified_owner(root, row)
+                if not authorized():
+                    raise ValueError('owner_binding_changed')
+                if use_private_bot:
+                    text, files_ok = _private_bot_send_files(root, cid, target, text, refs, private_bot_control.send_file,
+                                                            checkpoint=True, authorized=authorized)
+                else:
+                    heading = text.split('\n', 1)[0]
+                    text, files_ok = private_files.private_result(root, cid, target, text, refs, call, authorized)
+                    if not files_ok and heading in text:
+                        notice, card = text.split(heading, 1)
+                        text = (heading + card).rstrip() + '\n' + notice.strip()
+                if not authorized():
+                    raise ValueError('owner_binding_changed')
+        elif phase == 'final' and not group and not private_override and not desktop and not (planned and planned['destination'] in ('cross_group_draft','cross_group_direct')):
             refs = private_files.references(text)
             if refs or len(text.encode()) > 20480:
                 if use_private_bot:

@@ -16,17 +16,18 @@ EXPLICIT_REPLY = re.compile(
     re.I,
 )
 QID_IN_TEXT = re.compile(r'\b(Q-[0-9a-f]{4,8})\b', re.I)
-CASE_TAG_IN_QUOTE = re.compile(r'(?:需要确认|追问)〔([0-9a-f]{7})〕')
+CASE_TAG_IN_QUOTE = re.compile(r'(?:需要确认|断点确认|追问)〔([0-9a-f]{7})〕')
 TASK_RECEIPT_QUOTE_RE = re.compile(
     r'^(?:Windows 接手 · [^\n]*\n)?(?:(?:追加|补发)?办理结果|已收到(?:确认)?|已收齐|正在收集|事项)〔[0-9a-f]{7}〕',
     re.I,
 )
+GROUP_FOOTER_CASE_TAG = re.compile(r'(?:^|\n)任务编号[：:]\s*〔([0-9a-f]{7})〕(?:\n|$)', re.I)
 SHORT_SELECTION = re.compile(
     r'^(?:选\s*)?(?:[A-Ea-e]|[1-5]|第[一二三四五1-5]个?|方案\s*[A-E1-5]|都可以|都行|按默认|确认|是的|对|不需要|不用|只要第一个|都要|只回(?:我)?私聊|仅(?:回)?私聊|不发群)(?:[，,。\s].{0,32})?$',
     re.I,
 )
 RESERVED_NEW_COMMAND = re.compile(
-    r'^(?:[@＠]大肥鱼[\s\u2005\u200b]*)?【(?:开始收集|收集|合并|合批|收尾|结束|追加|追加任务|取消|取消任务|确认追加|确认取消|模型|回报|发布说明|补充说明|更新说明|删除说明|说明|直回|直发群|发群|改发|不发|忽略|跳过|无需处理)',
+    r'^(?:[@＠]大肥鱼[\s\u2005\u200b]*)?【(?:看状态|看额度|开始收集|收集|合并|合批|收尾|结束|追加|追加任务|取消|取消任务|确认追加|确认取消|模型|回报|发布说明|补充说明|更新说明|删除说明|说明|直回|直发群|发群|改发|不发|忽略|跳过|无需处理)',
     re.I,
 )
 
@@ -56,6 +57,11 @@ def install(c):
     )""")
     if 'bot_channel' not in {r[1] for r in c.execute('PRAGMA table_info(clarifications)')}:
         c.execute("ALTER TABLE clarifications ADD COLUMN bot_channel TEXT NOT NULL DEFAULT 'feiyu'")
+    cols = {r[1] for r in c.execute('PRAGMA table_info(clarifications)')}
+    if 'checkpoint_stage' not in cols:
+        c.execute("ALTER TABLE clarifications ADD COLUMN checkpoint_stage TEXT NOT NULL DEFAULT ''")
+    if 'attachments_json' not in cols:
+        c.execute("ALTER TABLE clarifications ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]'")
     c.execute('CREATE INDEX IF NOT EXISTS clarifications_open ON clarifications(chat, sender, state, created_at)')
     c.execute('CREATE INDEX IF NOT EXISTS clarifications_case ON clarifications(case_id, round_no)')
 
@@ -97,7 +103,7 @@ def render_group_private_notice(text, *, case_id, group_name, thread_id=None):
     lines = raw.splitlines()
     if not lines:
         return raw
-    is_question = lines[0].startswith(f'需要确认〔{tag}〕')
+    is_question = lines[0].startswith((f'需要确认〔{tag}〕', f'断点确认〔{tag}〕'))
     if is_question:
         if any(line.startswith('来源群：') for line in lines[1:6]):
             out = []
@@ -117,9 +123,11 @@ def render_group_private_notice(text, *, case_id, group_name, thread_id=None):
     return '\n'.join([lines[0], compact_line, *lines[1:]])
 
 
-def format_question_message(case_id, qid, round_no, reason, questions, summary='', *, is_group=False, group_name=None, thread_id=None):
+def format_question_message(case_id, qid, round_no, reason, questions, summary='', *, is_group=False, group_name=None, thread_id=None, checkpoint_stage=''):
     tag = case_id[-7:]
     lines = [f'需要确认〔{tag}〕（编号 {qid} · 第 {round_no} 轮追问）']
+    if checkpoint_stage:
+        lines = [f'断点确认〔{tag}〕（编号 {qid} · 第 {round_no} 轮 · 阶段：{checkpoint_stage}）']
     if is_group:
         lines.append(_group_meta_block(case_id, group_name=group_name, thread_id=thread_id, compact=False))
     if reason:
@@ -155,7 +163,7 @@ def format_question_message(case_id, qid, round_no, reason, questions, summary='
     return '\n'.join(lines)
 
 
-def open_question(c, case_id, *, thread_id, chat, sender, origin, reason, questions, summary='', now=None, quiet=False, bot_channel=None):
+def open_question(c, case_id, *, thread_id, chat, sender, origin, reason, questions, summary='', now=None, quiet=False, bot_channel=None, checkpoint=False, checkpoint_stage='', attachments=None):
     """Open a durable clarification round, suspend execution, and queue the WeCom question."""
     now = time.time() if now is None else now
     install(c)
@@ -179,13 +187,23 @@ def open_question(c, case_id, *, thread_id, chat, sender, origin, reason, questi
     body = format_question_message(
         case_id, qid, round_no, reason, qlist, summary,
         is_group=is_group, group_name=gname, thread_id=thread_id,
+        checkpoint_stage=(checkpoint_stage or '等待选择') if checkpoint else '',
     )
+    from private_files import references
+    embedded = {target for _, _, target in references(body)} if attachments else set()
+    for target in dict.fromkeys(a for a in (attachments or []) if isinstance(a, str) and a not in embedded):
+        if target.startswith('outputs/') and not any(ch in target for ch in '<>\r\n'):
+            body += f'\n[断点附件](<{target}>)'
+        else:
+            body += '\n（附件路径无效，请使用 outputs/ 相对路径。）'
     c.execute(
         """INSERT INTO clarifications(qid,case_id,round_no,thread_id,chat,sender,origin,reason,questions_json,prompt_text,state,created_at,bot_channel)
            VALUES(?,?,?,?,?,?,?,?,?,?,'open',?,?)""",
         (qid, case_id, round_no, thread_id, chat, sender, origin, str(reason)[:500],
          json.dumps(qlist, ensure_ascii=False), body, now, bot_channel),
     )
+    c.execute('UPDATE clarifications SET checkpoint_stage=?, attachments_json=? WHERE qid=?',
+              (checkpoint_stage if checkpoint else '', json.dumps(attachments or [], ensure_ascii=False), qid))
     c.execute(
         "UPDATE cases SET category='awaiting_clarification', note=?, updated=? WHERE id=?",
         (f'等待确认（{qid} · 第 {round_no} 轮）：{str(reason)[:200]}', now, case_id),
@@ -292,18 +310,34 @@ def _match_open_target(c, item, text, quotes):
 
     # 2. Quoted bot clarification message
     if quotes:
+        import agent_relay
+        targets = {}
+        unresolved = False
+        agent_quote = False
         for q in quotes:
+            if agent_relay.is_agent_ask_quote(q):
+                agent_quote = True
+                continue
             mq = QID_IN_TEXT.search(q)
+            mc = CASE_TAG_IN_QUOTE.search(q)
             if mq:
                 hit = next((r for r in open_rows if r['qid'].upper() == mq.group(1).upper()), None)
-                if hit:
-                    return hit, text, 'quote_qid'
-            mc = CASE_TAG_IN_QUOTE.search(q)
-            if mc:
+                if hit and (not mc or hit['case_id'][-7:] == mc.group(1).lower()):
+                    targets[hit['qid']] = (hit, text, 'quote_qid')
+                else:
+                    unresolved = True
+                # A QID identifies a round. Never fall back to the next round of this case.
+            elif mc:
                 tag = mc.group(1).lower()
                 hits = [r for r in open_rows if r['case_id'][-7:] == tag]
                 if len(hits) == 1:
-                    return hits[0], text, 'quote_case'
+                    targets[hits[0]['qid']] = (hits[0], text, 'quote_case')
+                else:
+                    unresolved = True
+        if targets:
+            if len(targets) != 1 or agent_quote or unresolved:
+                return None, text, 'conflicting_quotes'
+            return next(iter(targets.values()))
 
     # 3. Bare Q-xxxx prefix without brackets (e.g. "Q-3F9A 选A")
     bare_q = re.match(r'^(?:[@＠]大肥鱼[\s\u2005\u200b]*)?(Q-[0-9a-f]{4,8})[\s：:,，]+([\s\S]+)$', text, re.I)
@@ -318,6 +352,7 @@ def _match_open_target(c, item, text, quotes):
             and not agent_relay.has_explicit_agent_target(text)
             and not any(
                 TASK_RECEIPT_QUOTE_RE.match(q.strip())
+                or GROUP_FOOTER_CASE_TAG.search(q)
                 or QID_IN_TEXT.search(q)
                 or CASE_TAG_IN_QUOTE.search(q)
                 or agent_relay.is_agent_ask_quote(q)
@@ -345,7 +380,7 @@ def intake_answer(c, root, item, epoch):
     row, answer, match_kind = _match_open_target(c, item, text, quotes)
 
     bot_channel = item.get('bot_channel') or 'feiyu'
-    if match_kind in ('unknown_qid', 'ambiguous_or_unknown_case', 'ambiguous_multiple_open'):
+    if match_kind in ('unknown_qid', 'ambiguous_or_unknown_case', 'ambiguous_multiple_open', 'conflicting_quotes'):
         open_rows = _open_clarifications_for_intake(c, item, bot_channel)[:8]
         listing = '、'.join(f'{r["qid"]}（事项〔{r["case_id"][-7:]}〕）' for r in open_rows)
         msg = (
@@ -353,6 +388,8 @@ def intake_answer(c, root, item, epoch):
             '格式：【答复 Q-XXXX】你的回答，或直接引用对应追问消息回复。'
             if open_rows else '未找到对应的待确认编号，请检查编号是否已答复或已取消。'
         )
+        if match_kind == 'conflicting_quotes':
+            msg = '引用指向多个问题，请单独引用要答复的问题卡。'
         cid = make_case(c, item, 'control', category='control', note=msg, bot_channel=bot_channel)
         c.execute('INSERT OR IGNORE INTO request_routes VALUES(?,?,?)', (cid, 'control', 'group' if item['chattype'] == 'group' else 'private'))
         phase = 'origin_received' if item['chattype'] == 'group' else 'first'
@@ -366,12 +403,16 @@ def intake_answer(c, root, item, epoch):
     if c.execute('SELECT 1 FROM clarifications WHERE answered_mid=?', (item['msgid'],)).fetchone():
         return True
 
+    return accept_answer(c, row, item['msgid'], answer, epoch)
+
+
+def accept_answer(c, row, mid, answer, epoch):
     cid = row['case_id']
     qid = row['qid']
-    c.execute('UPDATE sources SET case_id=? WHERE mid=? AND case_id IS NULL', (cid, item['msgid']))
+    c.execute('UPDATE sources SET case_id=? WHERE mid=? AND case_id IS NULL', (cid, mid))
     c.execute(
         "UPDATE clarifications SET state='answered', answered_mid=?, answer_text=?, answered_at=? WHERE qid=? AND state='open'",
-        (item['msgid'], answer[:8000], epoch, qid),
+        (mid, answer[:8000], epoch, qid),
     )
     c.execute(
         "UPDATE cases SET category='work', note=?, updated=? WHERE id=?",

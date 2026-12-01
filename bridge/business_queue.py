@@ -38,9 +38,10 @@ def load(path, default):
 
 @contextmanager
 def db(root, write=False):
-    conn = sqlite3.connect(Path(root) / 'business.sqlite3', timeout=10)
+    conn = sqlite3.connect(Path(root) / 'business.sqlite3', timeout=25)
     conn.row_factory = sqlite3.Row
     try:
+        conn.execute('PRAGMA busy_timeout=25000')
         conn.execute('PRAGMA foreign_keys=ON')
         if write:
             conn.execute('BEGIN IMMEDIATE')
@@ -89,6 +90,10 @@ def initialize(root):
         group_relay.install(c)
         import agent_relay
         agent_relay.install(c)
+        import status_board
+        status_board.install(c)
+        import quota_board
+        quota_board.install(c)
         if 'bot_channel' not in {r[1] for r in c.execute('PRAGMA table_info(cases)')}:
             c.execute("ALTER TABLE cases ADD COLUMN bot_channel TEXT NOT NULL DEFAULT 'feiyu'")
 
@@ -215,10 +220,11 @@ def insert_source(c,item):
 
 BOT_QUOTE_CASE_TAG = re.compile(
     r'^(?:Windows 接手 · [^\n]*\n)?'
-    r'(?:(?:追加|补发)?办理结果|已收到(?:确认)?|已收齐|正在收集|需要确认|追问|提醒[：:]\s*事项|事项|已授权)'
+    r'(?:(?:追加|补发)?办理结果|已收到(?:确认)?|已收齐|正在收集|需要确认|断点确认|追问|提醒[：:]\s*事项|事项|已授权)'
     r'〔([0-9a-f]{7})〕',
     re.I,
 )
+GROUP_FOOTER_CASE_TAG = re.compile(r'(?:^|\n)任务编号[：:]\s*〔([0-9a-f]{7})〕(?:\n|$)', re.I)
 BOT_QUOTE_DRAFT_ID = re.compile(r'^【待确认群答复\s*·\s*(D-[0-9a-f]{4,8})】', re.I)
 
 
@@ -234,7 +240,7 @@ def quote_links(c,item):
         if len(rows)==1 and rows[0][0] not in targets:
             targets.append(rows[0][0])
             continue
-        m_tag=BOT_QUOTE_CASE_TAG.match(q)
+        m_tag=BOT_QUOTE_CASE_TAG.match(q) or GROUP_FOOTER_CASE_TAG.search(q)
         if m_tag:
             tag=m_tag.group(1).lower()
             if (item.get('chattype')=='single' and item.get('sender')==item.get('chatid')
@@ -306,6 +312,12 @@ def ingest_new(c,root,row,item,epoch):
     import task_controls
 
     bot_channel = item.get('bot_channel') or row.get('bot_channel') or 'feiyu'
+    import status_board
+    if status_board.intake(c, root, item, epoch, bot_channel):
+        return
+    import quota_board
+    if quota_board.intake(c, root, item, epoch, bot_channel):
+        return
     # 1. Colleague group mentions are strictly zero-LLM static conclusion lookups / private owner push.
     if request_flow.member_group(root, item):
         conclusion_notes.handle_colleague_group_message(c, root, item, epoch)
@@ -981,7 +993,10 @@ def sync_t3(root):
                     try:
                         group_replies.queue_answer(c,root,cid,chat,payload,native=True)
                     except ValueError as error:
-                        c.execute("UPDATE chat_receipts SET state='needs_public_review',detail=? WHERE case_id=? AND phase=? AND state='waiting'",(str(error),cid,group_replies.PHASE))
+                        updated=c.execute("UPDATE chat_receipts SET state='needs_public_review',detail=? WHERE case_id=? AND phase=? AND state='waiting'",(str(error),cid,group_replies.PHASE)).rowcount
+                        if updated:
+                            import chat_feedback
+                            chat_feedback.queue_group_review_alert(c,root,cid,group_replies.PHASE,str(error))
                 c.execute("UPDATE lanes SET state=?,detail=?,result=?,evidence=?,changed=? WHERE case_id=? AND target='local' AND (state<>? OR detail<>? OR result<>?)",
                           (state,details,answer,dumped(evidence),time.time(),cid,state,details,answer))
             if answer:write_result(root,cid)

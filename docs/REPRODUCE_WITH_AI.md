@@ -43,6 +43,7 @@ npm install
    - 将该项目的 `projectId` 填入 `t3_project_id`。
    - 将 `t3_home`、`t3_cli`、`tasks_root` 改为你本机的实际路径。
    - 根据你本机已登录的 Provider，调整 `entry_model`（轻量入口模型）和 `escalation_model`（重槽接力模型）。
+   - 如需调整 401 OAuth 自动重连、全项目失败告警、卡死巡检或 `【看额度】` 浏览器路径，可按模板中的 `auth_reconnect_*`、`thread_failure_alert_*`、`stall_watch_*`（`stall_watch_exempt_threads` 可填豁免巡检的线程 ID）与可选 `quota_browser_exe` 配置。
 2. **`identity_mapping.json`**（复制自 `config/identity_mapping.example.json`）
    - 启动接收器后，用本人企业微信给 Bot 发一条私聊测试消息，从 `queue/` 落盘记录中读取你的稳定 `sender`（即 WebSocket `userid`）。
    - 将该精确 ID 填入 `owner_ws_userids` 数组。**未配置前系统默认 Fail-Closed，不会执行任何指令。**
@@ -77,6 +78,8 @@ npm install
 | `FEIYU_LARGE_VIDEO_GROUP` | 超 19.5 MB 大视频原画兜底目标群名称 | `【视频验收群】` |
 | `WECOM_CLI_SCRIPT` | 可选：本地 `wecom-cli` 封装脚本路径（用于查询群名列表） | `~/.codex/skills/wecom-unified/scripts/run_cli.py` |
 | `FEIYU_P4_WORKSPACE` / `FEIYU_P4_PROJECT_SUBPATH` / `FEIYU_P4_CLIENT` / `FEIYU_P4_USER` | 可选：仅当启用 `peer_pending.py` 做 Perforce 工程待审变更时配置 | 示例占位值 |
+| `FEIYU_P4_KNOWN_DEPOTS` | 可选：逗号分隔的 Perforce depot 根正则片段，供 `group_replies.py` 在群回复中放行 `//<Depot>/...` 路径 | 空（仅内置 `depot`、`example_*`、`ue*`） |
+| `FEIYU_CONTEXT_WATCH_EXTRA_SKILLS` | 可选：逗号分隔的受保护高保真 Skill 名称，追加到 `t3_context_watch.py` 识别规则 | 空 |
 
 ---
 

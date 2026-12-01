@@ -70,6 +70,13 @@ def _read_json(path):
     return read_json_retry(path)
 
 
+def _status_epoch(st):
+    try:
+        return datetime.fromisoformat(str(st['updated_at']).replace('Z', '+00:00')).timestamp()
+    except (KeyError, ValueError, TypeError):
+        return 0.0
+
+
 def is_running(root=ROOT):
     root = Path(root)
     with SingleInstance('BridgeDaemon', root) as probe:
@@ -345,7 +352,11 @@ def run(root=ROOT):
                 except Exception:
                     logging.exception('Unexpected maintenance_loop error')
 
+        import status_board
+        import quota_board
         worker_specs = [
+            ('feiyu-status-board', status_board.serve, (stopped, root)),
+            ('feiyu-quota-board', quota_board.serve, (stopped, root)),
             ('feiyu-reconcile', reconcile_loop, ()),
             ('feiyu-t3-dispatch', t3_dispatch.serve, (stopped, root, request_reconcile)),
             ('feiyu-chat-feedback', chat_feedback.serve, (stopped, root, None, None)),
@@ -416,6 +427,7 @@ def start(root=ROOT):
     if is_running(root):
         return {'running': True, 'already_running': True, **_read_json(root / STATUS_FILE)}
     (root / STOP_FILE).unlink(missing_ok=True)
+    started_at = time.time()
     with (root / 'bridge-daemon.log').open('ab') as logf:
         mode, via = _spawn_detached(
             [sys.executable, str(Path(__file__).resolve()), 'run', '--root', str(root)],
@@ -427,7 +439,12 @@ def start(root=ROOT):
         time.sleep(0.25)
         if is_running(root):
             st = _read_json(root / STATUS_FILE)
-            if st.get('state') == 'running':
+            ds = _read_json(root / 'local-dispatch-status.json')
+            if (
+                st.get('state') == 'running'
+                and _status_epoch(st) >= started_at - 1.0
+                and _status_epoch(ds) >= started_at - 1.0
+            ):
                 out = {'running': True, **st}
                 if mode == 'delegated':
                     out['delegated_via'] = via

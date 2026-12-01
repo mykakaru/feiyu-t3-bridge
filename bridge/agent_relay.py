@@ -1,8 +1,8 @@
 """Agent-to-Owner WeCom ask registry and zero-LLM reply relay back to originating T3 threads.
 
 Enables any local T3 Agent (including threads outside the Feiyu project) to message the owner
-via Claude (`private_bot`) with an embedded Agent identity footer, and routes the owner's
-quoted or session-code replies directly back into the originating T3 thread via `t3 thread send`.
+via Claude (`private_bot`) or Feiyu (`feiyu`) with an embedded Agent identity footer, and routes
+the owner's quoted or session-code replies directly back into the originating T3 thread via `t3 thread send`.
 If the originating thread is archived or no longer exists, cleanly falls back to the normal
 Feiyu new-task pipeline and states the reason in the owner receipt.
 """
@@ -11,7 +11,10 @@ from __future__ import annotations
 from hashlib import sha256
 import json
 import logging
+import os
+from pathlib import Path
 import re
+import sys
 import time
 
 from identity import resolve
@@ -22,11 +25,11 @@ SESSION_CODE_RE = re.compile(r'(?<![A-Za-z0-9_-])(A-[0-9a-f]{4,8})(?![A-Za-z0-9_
 
 AGENT_FOOTER_SESSION_RE = re.compile(r'来自\s*Agent〔(A-[0-9a-f]{4,8})〕', re.I)
 AGENT_FOOTER_TITLE_RE = re.compile(
-    r'来自\s*Agent〔A-[0-9a-f]{4,8}〕\s*[·•]\s*([^|\r\n]{1,60}?)\s*(?:\||threadId|$)',
+    r'来自\s*Agent〔A-[0-9a-f]{4,8}〕\s*[·•]\s*([^|\r\n]{1,60}?)\s*(?:\||threadId|会话\s*ID|$)',
     re.I,
 )
 AGENT_FOOTER_THREAD_RE = re.compile(
-    r'\bthreadId\s*[：:]\s*([A-Za-z0-9][A-Za-z0-9:._-]{3,127})',
+    r'(?:\bthreadId|会话\s*ID)\s*[：:]\s*([A-Za-z0-9][A-Za-z0-9:._-]{3,127})',
     re.I,
 )
 AGENT_FOOTER_LINE_RE = re.compile(
@@ -37,7 +40,7 @@ AGENT_FOOTER_LINE_RE = re.compile(
 # Never hijack Feiyu task receipts, clarification cards, group drafts, or colleague pushes.
 FEIYU_CARD_QUOTE_RE = re.compile(
     r'^(?:Windows 接手 · [^\n]*\n)?'
-    r'(?:(?:(?:追加|补发)?办理结果|已收到(?:确认)?|已收齐|正在收集|需要确认|追问|提醒[：:]\s*事项|事项|已授权|进展通报)〔[0-9a-f]{7}〕'
+    r'(?:(?:(?:追加|补发)?办理结果|已收到(?:确认)?|已收齐|正在收集|需要确认|断点确认|追问|提醒[：:]\s*事项|事项|已授权|进展通报)〔[0-9a-f]{7}〕'
     r'|【(?:待确认群答复|群友提问待处理)\s*·)',
     re.I,
 )
@@ -45,7 +48,7 @@ FEIYU_CARD_QUOTE_RE = re.compile(
 # Reserved bridge commands that must never be swallowed by agent relay.
 RESERVED_BRIDGE_CMD_RE = re.compile(
     r'^(?:[@＠]大肥鱼[\s\u2005\u200b]*)?'
-    r'【(?:开始收集|收集|合并|合并处理|合批|开始合并|批量开始|合并开始|收尾|结束|取消收集|要求|'
+    r'【(?:看状态|看额度|开始收集|收集|合并|合并处理|合批|开始合并|批量开始|合并开始|收尾|结束|取消收集|要求|'
     r'追加(?:任务)?|取消(?:任务)?|确认追加|确认取消|模型|回报|'
     r'发布说明|补充说明|更新说明|删除说明|说明|进度|'
     r'直回|直发群|发群|改发|修改并发送|不发|忽略|跳过|无需处理|不用管|作废|'
@@ -88,6 +91,8 @@ def install(c):
         body_sha256 TEXT NOT NULL,
         created_at REAL NOT NULL
     )""")
+    if 'options_json' not in {r[1] for r in c.execute('PRAGMA table_info(agent_outbound_asks)')}:
+        c.execute("ALTER TABLE agent_outbound_asks ADD COLUMN options_json TEXT NOT NULL DEFAULT '[]'")
     c.execute('CREATE INDEX IF NOT EXISTS agent_asks_session ON agent_outbound_asks(session_code, created_at DESC)')
     c.execute('CREATE INDEX IF NOT EXISTS agent_asks_thread ON agent_outbound_asks(thread_id, created_at DESC)')
     c.execute('CREATE INDEX IF NOT EXISTS agent_asks_chat ON agent_outbound_asks(chatid, created_at DESC)')
@@ -115,6 +120,32 @@ def install(c):
 
 def valid_thread_id(thread_id):
     return isinstance(thread_id, str) and bool(THREAD_ID_RE.fullmatch(thread_id.strip()))
+
+
+def resolve_thread_id(explicit='', *, allow_env=True):
+    """Return explicit thread_id or auto-detected valid T3CODE_THREAD_ID from environment."""
+    raw = str(explicit or '').strip()
+    if raw:
+        return raw
+    if not allow_env:
+        return ''
+    env_tid = str(os.environ.get('T3CODE_THREAD_ID') or '').strip()
+    return env_tid if valid_thread_id(env_tid) else ''
+
+
+def read_cli_text(args):
+    """Read CLI message text from --text-file, --stdin / '-', or --text."""
+    if getattr(args, 'text_file', ''):
+        return Path(args.text_file).read_text(encoding='utf-8-sig')
+    if getattr(args, 'stdin', False) or getattr(args, 'text', '') == '-':
+        if sys.stdin is None:
+            return ''
+        try:
+            sys.stdin.reconfigure(encoding='utf-8')
+        except Exception:
+            pass
+        return sys.stdin.read()
+    return getattr(args, 'text', '') or ''
 
 
 def clean_title(title):
@@ -186,6 +217,92 @@ def decorate_message(text, session_code, thread_id, *, title='', limit=WECOM_MAR
     return trimmed + tail, footer_line
 
 
+def prepare_outbound_ask(root, thread_id, text, *, title='', dry_run=False):
+    """Validate inputs, allocate/preview A-XXXX session code, and format outbound ask footer."""
+    from business_queue import db
+
+    root = Path(root)
+    tid = str(thread_id or '').strip()
+    if not valid_thread_id(tid):
+        return False, {'success': False, 'errcode': -10, 'errmsg': 'invalid_thread_id'}
+    body_text = str(text or '').strip()
+    if not body_text:
+        return False, {'success': False, 'errcode': -11, 'errmsg': 'empty_text'}
+
+    clean_t = clean_title(title)
+    if dry_run:
+        code = derive_session_code(tid)
+        if (root / 'business.sqlite3').is_file():
+            try:
+                with db(root) as c:
+                    if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_outbound_asks'").fetchone():
+                        row = c.execute(
+                            'SELECT session_code FROM agent_outbound_asks WHERE thread_id=? ORDER BY id DESC LIMIT 1',
+                            (tid,),
+                        ).fetchone()
+                        if row and row['session_code']:
+                            code = row['session_code'].upper()
+            except Exception:
+                pass
+    else:
+        with db(root, True) as c:
+            code = allocate_session_code(c, tid)
+    full_text, footer = decorate_message(body_text, code, tid, title=clean_t)
+    return True, {
+        'thread_id': tid,
+        'title': clean_t,
+        'session_code': code,
+        'full_text': full_text,
+        'footer': footer,
+    }
+
+
+def send_checkpoint(text, attachments, options, checkpoint, dry_run, send_card, send_file):
+    """Validate the bundle before sending. Keep prepared files alive through IPC."""
+    from tempfile import TemporaryDirectory
+    from subprocess import SubprocessError
+    import private_files
+
+    options = [str(o).strip() for o in (options or ())]
+    if len(options) > 3 or any(not o or len(o) > 300 or '\n' in o for o in options):
+        return {'success': False, 'errmsg': '请给出最多三个单行选项，每项不超过 300 字。'}
+    if checkpoint or options:
+        text = '\n'.join(['断点确认', text, *(f'[{chr(65+i)}] {o}' for i, o in enumerate(options))])
+        if len(text.encode()) > WECOM_MARKDOWN_LIMIT - 1000:
+            return {'success': False, 'errmsg': '断点问题过长，请缩短正文。'}
+    sent = []
+    try:
+        with TemporaryDirectory(prefix='agent-attachments-') as tmp:
+            prepared = []
+            for i, path in enumerate(attachments or ()):
+                folder = Path(tmp, str(i))
+                folder.mkdir()
+                source = Path(path).resolve(strict=True)
+                if not source.is_file():
+                    raise private_files.FileIssue(f'附件不是普通文件：{source.name}')
+                prepared.append(private_files.prepare_deliverable(source, folder))
+            if not dry_run:
+                for path, kind, _ in prepared:
+                    response = send_file(path, kind)
+                    if not response.get('success') or response.get('errcode', 0):
+                        return {**response, 'success': False, 'sent_files': sent}
+                    sent.append(path.name)
+            return {**send_card(text, options), 'sent_files': sent}
+    except (OSError, ValueError, RuntimeError, SubprocessError, private_files.FileIssue) as exc:
+        return {'success': False, 'errmsg': str(exc), 'sent_files': sent}
+
+
+def expand_selection(text, options_json):
+    options = json.loads(options_json)
+    match = re.fullmatch(r'(?:选\s*)?([A-C1-3])(?:[，,。\s]+(.*))?', text.strip(), re.I | re.S)
+    if not options or not match:
+        return text
+    index = 'ABC'.find(match[1].upper()) if match[1].isalpha() else int(match[1])-1
+    if index >= len(options):
+        return text
+    return f'主人选择：{chr(65+index)}（{options[index]}）' + ('，' + match[2] if match[2] else '')
+
+
 def register_ask(
     root,
     *,
@@ -198,6 +315,7 @@ def register_ask(
     ws_req_id=None,
     msgid=None,
     bot_channel='private_bot',
+    options=None,
     now=None,
 ):
     from business_queue import db
@@ -213,8 +331,8 @@ def register_ask(
         cur = c.execute(
             """INSERT OR REPLACE INTO agent_outbound_asks(
                    req_id, ws_req_id, msgid, session_code, thread_id, title,
-                   chatid, bot_channel, body, body_sha256, created_at
-               ) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                   chatid, bot_channel, body, body_sha256, created_at, options_json
+               ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 req_id or None,
                 ws_req_id or None,
@@ -227,6 +345,7 @@ def register_ask(
                 text,
                 digest,
                 ts,
+                json.dumps(options or [], ensure_ascii=False),
             ),
         )
         return {
@@ -245,7 +364,7 @@ def is_agent_ask_quote(quote):
     q = quote.strip()
     if not q or FEIYU_CARD_QUOTE_RE.match(q):
         return False
-    return bool(AGENT_FOOTER_SESSION_RE.search(q) or AGENT_FOOTER_THREAD_RE.search(q))
+    return bool(_is_checkpoint(q) or AGENT_FOOTER_SESSION_RE.search(q) or AGENT_FOOTER_THREAD_RE.search(q))
 
 
 def has_explicit_agent_target(text):
@@ -312,14 +431,71 @@ def _lookup_ask_by_session(c, session_code, chatid):
     ).fetchone()
 
 
-def _match_quote_in_db(c, quote, chatid):
+def _is_checkpoint(text):
+    return text.partition('\n')[0].strip() == '断点确认'
+
+
+def _checkpoint_text(text):
+    # WeCom renders Markdown list markers and emphasis in quoted plain text.
+    # Preserve technical punctuation (e.g. C#, ~6,600) and literal thread IDs.
+    identity = ''
+    footer = AGENT_FOOTER_LINE_RE.search(text)
+    if footer:
+        thread = AGENT_FOOTER_THREAD_RE.search(text, footer.start())
+        if thread:
+            text, identity = text[:thread.start(1)], text[thread.start(1):]
+    text = re.sub(r'(?m)^[ \t]*[-·•][ \t]+', '', text)
+    text = re.sub(r'[*_`]', '', text)
+    return ' '.join((text + identity).split())
+
+
+def _match_checkpoint(c, quotes, chatid, channel, reply):
+    rows = c.execute(
+        """SELECT * FROM agent_outbound_asks WHERE chatid=? AND bot_channel=?
+           AND body LIKE '断点确认%' ORDER BY id DESC""", (chatid, channel))
+    cards = {}
+    for row in rows:
+        if _is_checkpoint(row['body']):
+            # A retransmission of the identical card carries the same answer semantics.
+            key = (row['thread_id'], row['body'], row['options_json'])
+            cards.setdefault(key, row)
+    rendered = {key: _checkpoint_text(row['body']) for key, row in cards.items()}
+    candidates = set(cards)
+    has_card_text = False
+    for quote in dict.fromkeys(quotes):
+        if not _is_checkpoint(quote):
+            # Mixed-message callbacks can contain a separate identity line.
+            if is_agent_ask_quote(quote) or FEIYU_CARD_QUOTE_RE.match(quote):
+                fragment = _checkpoint_text(quote)
+                candidates.intersection_update(k for k, body in rendered.items() if fragment in body)
+            continue
+        normalized = _checkpoint_text(quote)
+        hits = {key for key, body in rendered.items() if body == normalized}
+        if not hits:
+            prefix = normalized.removesuffix('…').removesuffix('...').rstrip()
+            if prefix == '断点确认':
+                continue
+            hits = {key for key, body in rendered.items() if body.startswith(prefix)}
+        if not hits:
+            return {'error': 'unknown_checkpoint'}
+        has_card_text = True
+        candidates.intersection_update(hits)
+    if len(candidates) != 1 or not has_card_text:
+        return {'error': 'ambiguous_checkpoint'}
+    row = cards[candidates.pop()]
+    return dict(thread_id=row['thread_id'], session_code=row['session_code'], title=row['title'],
+                ask_id=row['id'], match_kind='quote_registered_body',
+                reply_text=expand_selection(reply, row['options_json']), quoted_summary=_summarize_quote(row['body']))
+
+
+def _match_quote_in_db(c, quote, chatid, channel):
     q = quote.strip()
     if len(q) < 20:
         return None
     q_hash = sha256(q.encode('utf-8')).hexdigest()
     exact = c.execute(
-        'SELECT * FROM agent_outbound_asks WHERE chatid=? AND body_sha256=? ORDER BY created_at DESC LIMIT 1',
-        (chatid, q_hash),
+        'SELECT * FROM agent_outbound_asks WHERE chatid=? AND bot_channel=? AND body_sha256=? ORDER BY created_at DESC LIMIT 1',
+        (chatid, channel, q_hash),
     ).fetchone()
     if exact:
         return exact
@@ -327,8 +503,8 @@ def _match_quote_in_db(c, quote, chatid):
     if len(q_norm) < 20:
         return None
     rows = c.execute(
-        'SELECT * FROM agent_outbound_asks WHERE chatid=? ORDER BY created_at DESC, id DESC LIMIT 50',
-        (chatid,),
+        'SELECT * FROM agent_outbound_asks WHERE chatid=? AND bot_channel=? ORDER BY created_at DESC, id DESC LIMIT 50',
+        (chatid, channel),
     ).fetchall()
     prefix = q_norm[:120]
     matched = []
@@ -350,6 +526,64 @@ def _owner_private_ok(root, item):
     )
 
 
+def _match_agent_quote(c, q, chatid, channel, text):
+    if FEIYU_CARD_QUOTE_RE.match(q):
+        return None
+    footer = AGENT_FOOTER_LINE_RE.search(q)
+    identity = footer.group(0) if footer else q
+    m_tid = AGENT_FOOTER_THREAD_RE.search(identity)
+    m_code = AGENT_FOOTER_SESSION_RE.search(identity)
+    m_title = AGENT_FOOTER_TITLE_RE.search(identity)
+    exact = c.execute(
+        'SELECT * FROM agent_outbound_asks WHERE chatid=? AND bot_channel=? AND body_sha256=? ORDER BY id DESC LIMIT 1',
+        (chatid, channel, sha256(q.encode()).hexdigest()),
+    ).fetchone()
+    if exact:
+        return dict(thread_id=exact['thread_id'], session_code=exact['session_code'], title=exact['title'],
+                    ask_id=exact['id'], match_kind='quote_registered_body',
+                    reply_text=expand_selection(text, exact['options_json']), quoted_summary=_summarize_quote(q))
+    if m_tid or m_code:
+        tid = m_tid.group(1).strip() if m_tid else ''
+        code = m_code.group(1).upper() if m_code else ''
+        title = clean_title(m_title.group(1)) if m_title else ''
+        ask_row = None
+        if tid:
+            ask_row = _lookup_ask_by_thread(c, tid, chatid)
+        elif code:
+            ask_row = _lookup_ask_by_session(c, code, chatid)
+        if not tid and ask_row:
+            tid = ask_row['thread_id']
+        if not code:
+            code = (ask_row['session_code'].upper() if ask_row else derive_session_code(tid)) if tid else ''
+        if not title and ask_row:
+            title = ask_row['title'] or ''
+        if tid and valid_thread_id(tid):
+            return {
+                'thread_id': tid,
+                'session_code': code or derive_session_code(tid),
+                'title': title,
+                'ask_id': ask_row['id'] if ask_row else None,
+                'match_kind': 'quote_footer',
+                'reply_text': text,
+                'quoted_summary': _summarize_quote(q),
+            }
+        if code:
+            return {'error': 'unknown_session', 'session_code': code}
+    else:
+        db_hit = _match_quote_in_db(c, q, chatid, channel)
+        if db_hit:
+            return {
+                'thread_id': db_hit['thread_id'],
+                'session_code': db_hit['session_code'].upper(),
+                'title': db_hit['title'] or '',
+                'ask_id': db_hit['id'],
+                'match_kind': 'quote_registered_body',
+                'reply_text': text,
+                'quoted_summary': _summarize_quote(q),
+            }
+    return None
+
+
 def match_reply(c, root, item):
     """Resolve an owner private reply to an Agent-ask target, or return None.
 
@@ -369,53 +603,24 @@ def match_reply(c, root, item):
     install(c)
     chatid = item['chatid']
     quotes = [q.strip() for q in (item.get('quotes') or []) if isinstance(q, str) and q.strip()]
+    channel = item.get('bot_channel') or 'feiyu'
+    if any(_is_checkpoint(q) for q in quotes):
+        return _match_checkpoint(c, quotes, chatid, channel, text)
 
-    # 1. Quoted Agent-ask message (highest priority, most natural UX)
-    for q in quotes:
-        if FEIYU_CARD_QUOTE_RE.match(q):
-            continue
-        m_tid = AGENT_FOOTER_THREAD_RE.search(q)
-        m_code = AGENT_FOOTER_SESSION_RE.search(q)
-        m_title = AGENT_FOOTER_TITLE_RE.search(q)
-        if m_tid or m_code:
-            tid = m_tid.group(1).strip() if m_tid else ''
-            code = m_code.group(1).upper() if m_code else ''
-            title = clean_title(m_title.group(1)) if m_title else ''
-            ask_row = None
-            if tid:
-                ask_row = _lookup_ask_by_thread(c, tid, chatid)
-            elif code:
-                ask_row = _lookup_ask_by_session(c, code, chatid)
-            if not tid and ask_row:
-                tid = ask_row['thread_id']
-            if not code:
-                code = (ask_row['session_code'].upper() if ask_row else derive_session_code(tid)) if tid else ''
-            if not title and ask_row:
-                title = ask_row['title'] or ''
-            if tid and valid_thread_id(tid):
-                return {
-                    'thread_id': tid,
-                    'session_code': code or derive_session_code(tid),
-                    'title': title,
-                    'ask_id': ask_row['id'] if ask_row else None,
-                    'match_kind': 'quote_footer',
-                    'reply_text': text,
-                    'quoted_summary': _summarize_quote(q),
-                }
-            if code:
-                return {'error': 'unknown_session', 'session_code': code}
-        else:
-            db_hit = _match_quote_in_db(c, q, chatid)
-            if db_hit:
-                return {
-                    'thread_id': db_hit['thread_id'],
-                    'session_code': db_hit['session_code'].upper(),
-                    'title': db_hit['title'] or '',
-                    'ask_id': db_hit['id'],
-                    'match_kind': 'quote_registered_body',
-                    'reply_text': text,
-                    'quoted_summary': _summarize_quote(q),
-                }
+    matches = []
+    for quote in dict.fromkeys(quotes):
+        hit = _match_agent_quote(c, quote, chatid, channel, text)
+        if hit:
+            matches.append(hit)
+    if matches:
+        if len(matches) == 1:
+            return matches[0]
+        registered = [hit for hit in matches if hit.get('match_kind') == 'quote_registered_body']
+        if (any('error' in hit for hit in matches)
+                or len({hit['thread_id'] for hit in matches}) > 1
+                or len({hit['ask_id'] for hit in registered}) > 1):
+            return {'error': 'conflicting_quotes'}
+        return registered[0] if registered else matches[0]
 
     # If quoting a Feiyu card (e.g. 办理结果〔...〕), never hijack unless owner explicitly used 【回复/转交/传话 A-xxxx】.
     quoting_feiyu_card = any(FEIYU_CARD_QUOTE_RE.match(q) for q in quotes)
@@ -537,7 +742,13 @@ def intake_reply(c, root, item, epoch):
     bot_channel = item.get('bot_channel') or 'feiyu'
     if 'error' in matched:
         code = matched.get('session_code') or ''
-        if matched['error'] == 'empty_reply':
+        if matched['error'] == 'ambiguous_checkpoint':
+            msg = '引用内容无法唯一对应断点，请在原私聊引用含选项的完整问题卡。'
+        elif matched['error'] == 'conflicting_quotes':
+            msg = '引用了多条不同的断点或问题卡，请单独引用其中一条再回复。'
+        elif matched['error'] == 'unknown_checkpoint':
+            msg = '在当前私聊未找到这张断点卡，请引用原问题卡回复。'
+        elif matched['error'] == 'empty_reply':
             msg = f'请在编号后填写要转交原 Agent〔{code}〕的回复内容。'
         else:
             msg = f'未找到 Agent 会话码 {code}，请核对编号或直接引用原 Agent 消息回复。'
@@ -582,12 +793,13 @@ def format_forwarded_message(row, source_item=None):
     received_at = (source_item or {}).get('received_at') or ''
     bot_channel = (source_item or {}).get('bot_channel') or 'private_bot'
     ch_label = '克劳德 / private_bot' if bot_channel == 'private_bot' else '大肥鱼 / feiyu'
+    ch_short = '克劳德' if bot_channel == 'private_bot' else '大肥鱼'
     header_parts = [f'会话码：{code}']
     if received_at:
         header_parts.append(f'时间：{received_at}')
     header_parts.append(f'渠道：{ch_label}')
     lines = [
-        '[来自主人企微私聊回复 · 经克劳德自动转交]',
+        f'[来自主人企微私聊回复 · 经{ch_short}自动转交]',
         '（' + ' · '.join(header_parts) + '）',
         '',
         '【主人回复原文】',

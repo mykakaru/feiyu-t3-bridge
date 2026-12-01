@@ -13,7 +13,7 @@ MODEL_ID = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}')
 PROVIDER_ID = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9._-]{0,39}')
 
 DEFAULT_ENTRY = {'provider': 'antigravity', 'model': 'gemini-4-hydrogen', 'effort': 'high'}
-DEFAULT_ESCALATION = {'provider': 'antigravity', 'model': 'gemini-4-neon', 'effort': 'xhigh'}
+DEFAULT_ESCALATION = {'provider': 'antigravity', 'model': 'gemini-4-neon', 'effort': 'high'}
 
 DEFAULT = {
     'entry_model': dict(DEFAULT_ENTRY),

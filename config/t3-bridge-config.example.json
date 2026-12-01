@@ -21,7 +21,7 @@
   "escalation_model": {
     "provider": "antigravity",
     "model": "gemini-4-neon",
-    "effort": "xhigh"
+    "effort": "high"
   },
   "clarification_mode": "strict",
   "regular_slots": 4,
@@ -33,5 +33,16 @@
   "auto_archive_after_seconds": 600,
   "archive_triage_on_escalate": true,
   "t3_turn_timeout_seconds": 10800,
-  "t3_launch_timeout_seconds": 90
+  "t3_launch_timeout_seconds": 90,
+  "auth_reconnect_enabled": true,
+  "auth_reconnect_max_attempts": 2,
+  "auth_reconnect_cooldown_seconds": 60,
+  "auth_reconnect_daily_cap": 24,
+  "auth_reconnect_recency_seconds": 7200,
+  "auth_reconnect_notify_after_seconds": 1800,
+  "thread_failure_alert_enabled": true,
+  "thread_failure_alert_recency_seconds": 7200,
+  "stall_watch_enabled": true,
+  "stall_watch_threshold_seconds": 1800,
+  "stall_watch_exempt_threads": []
 }

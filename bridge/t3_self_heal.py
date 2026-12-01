@@ -8,16 +8,19 @@ even when both WeCom bots and the bridge daemon are down.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import errno
 import json
 import os
 from pathlib import Path
 import secrets
+import threading
 import time
 
+import settings
 import t3_client
-from win_runtime import read_json_retry
+from win_runtime import SingleInstance, read_json_retry
 
 STATE_FILE = 'self-heal-state.json'
 GLOBAL_COOLDOWN_SECONDS = 600          # At most 1 self-heal thread per 10 min globally
@@ -25,6 +28,40 @@ SIGNATURE_COOLDOWN_SECONDS = 1800      # At most 1 self-heal thread per 30 min p
 ACTIVE_THREAD_GRACE_SECONDS = 1200     # Treat an active self-heal thread as live for up to 20 min
 MAX_DAILY_TRIGGERS = 12                # Hard daily circuit breaker
 RECOVERY_NOTIFY_MIN_OUTAGE = 120       # Notify owner via private_bot only for outages >= 2 min
+
+_TRIGGER_LOCKS_GUARD = threading.Lock()
+_TRIGGER_LOCKS: dict[str, threading.Lock] = {}
+
+
+@contextmanager
+def _acquire_trigger_lock(root):
+    """Non-blocking in-process + cross-process guard serializing maybe_trigger per bridge root."""
+    key = str(Path(root).resolve()).lower()
+    with _TRIGGER_LOCKS_GUARD:
+        tlock = _TRIGGER_LOCKS.get(key)
+        if tlock is None:
+            tlock = threading.Lock()
+            _TRIGGER_LOCKS[key] = tlock
+    if not tlock.acquire(blocking=False):
+        yield False
+        return
+    guard = None
+    try:
+        if os.name == 'nt':
+            try:
+                guard = SingleInstance('T3SelfHeal', key)
+            except OSError:
+                guard = None
+            if guard is not None and not guard.acquired:
+                guard.close()
+                guard = None
+                yield False
+                return
+        yield True
+    finally:
+        if guard is not None:
+            guard.close()
+        tlock.release()
 
 
 def _stamp():
@@ -111,10 +148,10 @@ def _recent_modified_files(root, limit=12):
 def _select_heal_target(root):
     cfg = t3_client.load_config(root)
     project_id = cfg.get('t3_project_id')
-    esc = cfg.get('escalation_model') or {}
-    provider = esc.get('provider') or 'antigravity'
-    model = esc.get('model') or 'gemini-4-neon'
-    return project_id, provider, model
+    esc = settings.read(root)['escalation_model']
+    provider, model, effort = esc['provider'], esc['model'], esc.get('effort')
+    options = t3_client.resolve_model_options(root, provider, model, effort)
+    return project_id, provider, model, effort, options
 
 
 def _is_thread_still_running(root, thread_id):
@@ -216,6 +253,41 @@ def maybe_trigger(
     Returns dict: {'triggered': bool, 'status': str, 'thread_id': str|None, ...}
     """
     root = Path(root).resolve()
+    sig = f'{component}:{reason}'
+    with _acquire_trigger_lock(root) as locked:
+        if not locked:
+            return {
+                'triggered': False,
+                'status': 'concurrent_trigger_in_progress',
+                'signature': sig,
+            }
+        return _maybe_trigger_locked(
+            root,
+            component,
+            reason,
+            sig=sig,
+            details=details,
+            components_snapshot=components_snapshot,
+            now=now,
+            start_thread_fn=start_thread_fn,
+            server_status_fn=server_status_fn,
+            is_thread_running_fn=is_thread_running_fn,
+        )
+
+
+def _maybe_trigger_locked(
+    root,
+    component,
+    reason,
+    *,
+    sig,
+    details=None,
+    components_snapshot=None,
+    now=None,
+    start_thread_fn=None,
+    server_status_fn=None,
+    is_thread_running_fn=None,
+):
     now = time.time() if now is None else float(now)
     state_path = root / STATE_FILE
     state = _read_json(state_path)
@@ -223,8 +295,6 @@ def maybe_trigger(
     if state.get('daily_date') != today:
         state['daily_date'] = today
         state['daily_count'] = 0
-
-    sig = f'{component}:{reason}'
 
     # 1. Hard daily cap
     if int(state.get('daily_count', 0)) >= MAX_DAILY_TRIGGERS:
@@ -277,15 +347,15 @@ def maybe_trigger(
             'signature': sig,
         }
 
-    project_id, provider, model = _select_heal_target(root)
-    if not project_id:
-        return {'triggered': False, 'status': 't3_project_id_missing', 'signature': sig}
-
-    title = f'【肥鱼桥自动告警】{component} {reason}'
-    prompt = build_diagnostic_prompt(root, component, reason, details, components_snapshot)
-
     launcher = start_thread_fn or t3_client.start_thread
     try:
+        project_id, provider, model, effort, options = _select_heal_target(root)
+        if not project_id:
+            return {'triggered': False, 'status': 't3_project_id_missing', 'signature': sig}
+
+        title = f'【肥鱼桥自动告警】{component} {reason}'
+        prompt = build_diagnostic_prompt(root, component, reason, details, components_snapshot)
+        extra = {'options': options} if options else {}
         res = launcher(
             root,
             project_id,
@@ -295,6 +365,7 @@ def maybe_trigger(
             prompt,
             wait=False,
             timeout=60,
+            **extra,
         )
     except Exception as exc:
         state['last_error'] = {'at': _stamp(), 'signature': sig, 'error': f'{type(exc).__name__}:{str(exc)[:200]}'}
@@ -331,6 +402,8 @@ def maybe_trigger(
         'thread_id': tid,
         'provider': provider,
         'model': model,
+        'effort': effort,
+        'options': options,
     })
     state['history'] = history[-30:]
     try:
@@ -344,6 +417,8 @@ def maybe_trigger(
         'signature': sig,
         'provider': provider,
         'model': model,
+        'effort': effort,
+        'options': options,
     }
 
 

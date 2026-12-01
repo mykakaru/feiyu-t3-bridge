@@ -9,6 +9,7 @@ Layer 2 (build_*_prompt + parse_t3_response): Mandatory structural audit contrac
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import re
 
@@ -205,6 +206,9 @@ PROTOCOL_FOOTER = f'''
 }}
 {JSON_END}
 
+### 微断点接管（Checkpoint HITL）
+长任务在不可逆 P4/UE 批改前、候选图或视频写入 outputs/ 后需要选择时、遇锁或阻塞时，在安全断点暂停。返回 `"action": "ASK"`、`"checkpoint": true`、`"checkpoint_stage": "阶段名"`，在 questions 的 options 中给出 1–3 个明确选项。可用 `"attachments": ["outputs/候选.png"]` 或问题内的 Markdown 附件链接。等主人回复后续办。
+
 ### 铁律（违反会导致误操作）：
 1. **强制追问铁律**：在执行任何写文件、改代码、调外部工具/企微外发、或得出方向性结论之前，你必须先做 5 项清晰度与一致性审计：
    - (a) 目标对象（文件/资产/文档/代码模块/受众）是否唯一明确？
@@ -231,7 +235,7 @@ def _format_pending_group_section(manifest):
         f'- 主人提到的目标群表述：`{res.get("query") or "未写明群名"}`（投递模式：{mode_label}）',
         f'- 未走快速通道原因：{res.get("reason") or "无精确或唯一连续子串命中"}',
         '- **你必须在发送前基于下方大肥鱼实时群列表与本地近期群线索做判断**：',
-        '  1. **高置信度唯一锁定**：如果你能结合群名（含跳字缩写如「男主适配 -> 角色动作联调群」、大小写/简称）或本地近期群线索（近期 `@提及`、讨论话题、发言人/待跟进提问 `F-xxxxxx`，必要时可只读调用 `wecom-cli contact users search` 对照英文名与中文名）**明确唯一锁定**一个群，则在 `FEIYU_JSON` 顶层填写：',
+        '  1. **高置信度唯一锁定**：如果你能结合群名（含跳字缩写如「动作联调 -> 角色动作联调群」、大小写/简称）或本地近期群线索（近期 `@提及`、讨论话题、发言人/待跟进提问 `F-xxxxxx`，必要时可只读调用 `wecom-cli contact users search` 对照英文名与中文名）**明确唯一锁定**一个群，则在 `FEIYU_JSON` 顶层填写：',
         '     `"target_group": {"chat_id": "wrk...", "chat_name": "群名或未命名群显示名", "reason": "一句话说明判定依据"}`，然后正常返回 `"action": "COMPLETED"`（`final_answer` 写可直接发群的干净中文答复，绝不含本机路径或凭据）。',
         '  2. **存在歧义或无法唯一锁定**：**绝不盲猜！** 请先筛选缩窄到最可能的 **≤ 3 个候选群**（每个选项写清群名或未命名群尾号 + 简短区分线索，方便主人一眼认出），并把最后一个选项设为 `"只回我私聊，不发群"`，然后立刻返回 `"action": "ASK"` 追问主人选择。',
         '  3. **主人选择仅回私聊**：若主人回复选择只回私聊/不发群，则在 `FEIYU_JSON` 顶层填写 `"target_group": {"cancel_group": true, "reason": "主人选择仅回私聊"}` 并返回 `"action": "COMPLETED"`。',
@@ -267,6 +271,8 @@ def _common_header(work, context, *, include_clarifications=True):
     pending_group = (manifest.get('group_target_resolution') or {}).get('status') == 'pending_model_selection' and not tgroup.get('chat_id')
     tgroup_name = tgroup.get('chat_name') or ('待模型在发送前判定/筛选确认的目标群' if pending_group else '指定目标群')
     is_owner_group_reply = bool(manifest.get('group_reply') and manifest['group_reply'].get('role') == 'owner')
+    is_in_group_output = is_owner_group_reply and return_route in ('original', 'native_original')
+    is_group_delivery = is_in_group_output or return_route in ('cross_group_draft', 'cross_group_direct')
     route_desc = {
         'original': (
             '原群回传（由大肥鱼直接发往本群；正文须为可直接发群的干净中文答复，严禁包含本机私有路径、凭据或内部会话信息）'
@@ -287,11 +293,28 @@ def _common_header(work, context, *, include_clarifications=True):
         f'- 运行中控制邮箱：`{work / "task-control.json"}`（开始前、每次外部写入前、阶段边界和结束前必须检查；如有【追加】或【取消】按要求应用或安全停机）',
         f'- 回报策略：{route_desc}',
         f'- 本地交付文件目录：`{work / "outputs"}`（如私聊或本人授权的原群/跨群需交付 ≤19.5 MB 的本地文件或视频，将原件放入此目录并在 `final_answer` 中以 `[文件名](<outputs/文件名>)` 引用，消息桥会自动上传并转为企微「文件附件（file）」卡片投递，严禁在群内直接裸发无法打开的本地链接或使用其他未验证的视频发送方式；普通群友请求禁止上传本地文件）',
-        f'- 大视频（>19.5 MB）保原画策略：默认保持 1080p+（按需最高 4K），严禁有损压制原片；优先委派 Codex Computer Use（`@oai/sky`）用本人企微直接发往【视频验收群】（保留本地原片，勿再以 `outputs/` 卡片重复触发 Bot 上传）；仅当路线 1 跑不通时，在视频生成/剪辑源头按完整展示段落拆分为 ≤19 MB 分段放入 `outputs/` 交付。',
+        f'- 大视频（>19.5 MB）保原画策略：默认保持 1080p+（按需最高 4K），严禁有损压制原片；优先委派 Codex Computer Use（`@oai/sky`）用本人企微直接发往{os.environ.get("FEIYU_LARGE_VIDEO_GROUP", "【视频验收群】")}（保留本地原片，勿再以 `outputs/` 卡片重复触发 Bot 上传）；仅当路线 1 跑不通时，在视频生成/剪辑源头按完整展示段落拆分为 ≤19 MB 分段放入 `outputs/` 交付。',
         '',
         '## 主人原始请求',
         goal,
     ]
+    if is_group_delivery:
+        lines.extend([
+            '',
+            '## 群内回复文风与表达规范（必须遵守）',
+            '生成发往群内的 `final_answer` 时，先根据原问题遣词判断问题类型，并严格按以下标准输出：',
+            '1. **区分问题类型**：',
+            '   - **要人做事**：询问“告诉我/他该怎么做”、请求具体操作方法或排查/修改步骤等明确指向执行动作的问题。',
+            '   - **情况介绍**：询问原因、现状、机制、影响范围、怎么回事等以了解情况为主的问题，并根据原问题遣词判断对方要**简略**还是**详细**。',
+            '2. **「要人做事」回答标准**：',
+            '   - 尽量精简，按 `1. / 2. / 3.` 条目列好必须步骤，对方照做即可达成目标。',
+            '   - 没有特意追加询问时，**不做防御性说明**（不堆免责声明、边缘假设、冗余背景或额外注意事项），只保留达成目标的必要步骤。',
+            '3. **「情况介绍」回答标准**：',
+            '   - **简略介绍**（原问题只需了解核心结论或关键情况）：标准与「要人做事」一致，只提炼关键事实与核心因果，确保对方能通过情况推导出所需关键信息即可，避免详细展开。',
+            '   - **详细介绍**（原问题明确要求展开说明、完整排查、对比分析或深入解释）：按常规详细回答标准输出。',
+        ])
+        if is_in_group_output:
+            lines.append('4. **群内编号标注**：消息桥会自动在原群答复末尾统一附加 `7 位任务编号` 与 `Agent ID`，`final_answer` 正文中不要重复手写。')
     quotes = [q.strip() for q in (anchor.get('quotes') or []) if isinstance(q, str) and q.strip()]
     related = manifest.get('related') or []
     if quotes or related:
@@ -476,6 +499,12 @@ def build_clarification_resume_prompt(work, context, qid, answer_text, explicit_
 
 
 def build_append_followup_prompt(work, context, changes, explicit_passthrough=None):
+    manifest = (context or {}).get('manifest') or {}
+    rroute = manifest.get('return_route', 'original')
+    is_group_delivery = (
+        (bool(manifest.get('group_reply')) and rroute in ('original', 'native_original'))
+        or rroute in ('cross_group_draft', 'cross_group_direct')
+    )
     lines = [
         f'# 主人运行中【追加】指令（请纳入本事项最新结果）',
         f'事项 ID：`{context["case_id"]}`，工作目录：`{work}`',
@@ -491,6 +520,8 @@ def build_append_followup_prompt(work, context, changes, explicit_passthrough=No
         '2. 否则将全部已确认追加整合进最终交付，并更新 `task-control-ack.json`（标记对应 `change_id` 为 `"applied"`）；',
         '3. 输出包含最新完整结果的 `FEIYU_JSON` 协议块（`action="COMPLETED"`）。',
     ])
+    if is_group_delivery:
+        lines.append('4. 本事项发往群内，请继续遵守前文的群内文风与精简/详细判断标准（仅在追加要求特意追问细节或防御边界时展开）。')
     if explicit_passthrough:
         lines.append(
             f'\n> 重要：继续使用显式锁定的 `{explicit_passthrough["provider"]} / {explicit_passthrough["model"]}` '
@@ -595,9 +626,16 @@ def parse_t3_response(raw_reply, workspace=None, *, waiting_for_answer=False):
         if not questions:
             fallback_q = data.get('reason') or _strip_envelope(raw_reply) or '指令存在歧义，请补充说明具体要求。'
             questions = [{'id': 'q1', 'question': fallback_q[:1200], 'options': []}]
+        attachments = [x for x in data['attachments'] if isinstance(x, str)] if isinstance(data.get('attachments'), list) else []
+        if data.get('checkpoint') is True:
+            from private_files import references
+            attachments.extend(dest for _, _, dest in references(_strip_envelope(raw_reply)) if dest.startswith('outputs/'))
         return {
             'action': 'ASK',
             'reason': str(data.get('reason') or '需要补充确认信息'),
+            'checkpoint': data.get('checkpoint') is True,
+            'checkpoint_stage': str(data.get('checkpoint_stage') or '')[:100],
+            'attachments': list(dict.fromkeys(attachments)),
             'questions': questions,
             'summary': str(data.get('summary_for_owner') or ''),
             'used_models': data.get('used_models') or [],

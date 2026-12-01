@@ -133,7 +133,7 @@ def is_pool_exhausted(root, pool, *, now=None):
 
 
 def _choose(pool, lightweight, catalog, cooldowns):
-    neon = ('antigravity', 'gemini-4-neon', 'xhigh')
+    neon = ('antigravity', 'gemini-4-neon', 'high')
     gpt = ('codex', 'gpt-6.2-sol', 'medium') if lightweight and pool == GEMINI else ('codex', 'gpt-6.2-astra', 'high')
     candidates = {SHARED: [neon, gpt], GEMINI: [gpt], CODEX: [neon]}.get(pool, [])
     for provider, model, effort in candidates:
@@ -145,6 +145,8 @@ def _choose(pool, lightweight, catalog, cooldowns):
                 continue
             key = entry.get('option_id')
             options = {key: effort} if key and effort in entry.get('efforts', []) else {}
+            if provider == 'antigravity' and not options:
+                continue
             role = ('cross_pool_executor' if provider == 'codex' else
                     'first_responder_commander' if pool == SHARED else 'cross_pool_commander')
             return dict(ok=True, provider=provider, model=model, pool=target_pool, options=options, role=role)

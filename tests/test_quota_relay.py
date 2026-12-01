@@ -90,7 +90,7 @@ class RelayTests(unittest.TestCase):
         payload = self.rpc.call_args.args[2]
         self.assertEqual(payload['workspaceStrategy'],{'type':'existing_worktree','worktreePath':str(self.root)})
         self.assertEqual((payload['runtimeMode'],payload['interactionMode']),('approval-required','plan'))
-        self.assertEqual(payload['modelSelection']['options'],[{'id':'thought_level','value':'xhigh'}])
+        self.assertEqual(payload['modelSelection']['options'],[{'id':'thought_level','value':'high'}])
         self.assertEqual(self.rpc.call_count,1)
         self.assertEqual(self.ask.call_args.args[1],row['target_thread_id'])
         self.assertEqual(self.ask.call_count,1)
@@ -120,6 +120,7 @@ class RelayTests(unittest.TestCase):
         payload = self.rpc.call_args.args[2]
         self.assertIn('@oai/sky',payload['initialMessage']['text'])
         self.assertEqual(payload['modelSelection']['model'],'gemini-4-neon')
+        self.assertEqual(payload['modelSelection']['options'], [{'id': 'thought_level', 'value': 'high'}])
 
     def test_both_exhausted_and_gpt_oss_shares_opus_pool(self):
         self.thread(model='gpt-oss-120b')
@@ -166,6 +167,17 @@ class RelayTests(unittest.TestCase):
         self.assertEqual(relay.choose_relay_target(self.root,relay.SHARED)['options'],{})
         self.catalog.return_value['providers']['codex']['enabled'] = False
         self.assertEqual(relay.choose_relay_target(self.root,relay.SHARED)['reason'],'catalog_unavailable')
+
+    def test_neon_relay_does_not_omit_high_when_unavailable(self):
+        catalog = fixtures.FAKE_CATALOG
+        self.catalog.return_value = dict(catalog, models=[
+            dict(entry, efforts=['xhigh']) if entry['id'] == 'gemini-4-neon' else entry
+            for entry in catalog['models']
+        ])
+        shared = relay.choose_relay_target(self.root, relay.SHARED)
+        self.assertEqual((shared['provider'], shared['options']), ('codex', {'reasoningEffort': 'high'}))
+        codex = relay.choose_relay_target(self.root, relay.CODEX)
+        self.assertEqual((codex['ok'], codex['reason']), (False, 'catalog_unavailable'))
 
     def test_cutoff_child_ownership_and_other_projects(self):
         self.projects.return_value.append(dict(self.project,project_id='p2'))
@@ -269,6 +281,45 @@ class ClientTests(unittest.TestCase):
                 argv = run.call_args.args[1]
                 self.assertEqual(argv[argv.index('--json')+1:],expected+['p','-'])
 
+    def test_resolve_model_options_uses_catalog_and_explicit_overrides(self):
+        with patch.object(client, 'live_catalog', return_value=fixtures.FAKE_CATALOG):
+            extras = {'reasoningEffort': 'max', 'serviceTier': 'priority'}
+            self.assertEqual(client.resolve_model_options(None, 'codex', 'gpt-6.2-astra', 'high', extras), extras)
+            with self.assertRaises(ValueError):
+                client.resolve_model_options(None, 'antigravity', 'gemini-4-neon', 'ultra')
+        with patch.object(client, 'live_catalog', return_value={}):
+            for provider, key in [('antigravity', 'thought_level'), ('codex', 'reasoningEffort'), ('claude', 'effort')]:
+                with self.subTest(provider=provider):
+                    self.assertEqual(client.resolve_model_options(None, provider, 'model', 'high'), {key: 'high'})
+
+    def test_native_model_reads_latest_planner_response_by_provider_thread(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / 'userdata').mkdir()
+            (root / 't3-bridge-config.json').write_text(json.dumps(dict(t3_home=temp)), encoding='utf-8')
+            with client.contextlib.closing(sqlite3.connect(root / 'userdata/statev2.sqlite')) as conn, conn:
+                conn.execute(
+                    'CREATE TABLE orchestration_v2_projection_provider_threads '
+                    '(thread_id, provider_thread_id, last_run_ordinal, updated_at, payload_json)')
+                conn.executemany('INSERT INTO orchestration_v2_projection_provider_threads VALUES(?,?,?,?,?)', [
+                    ('t', 'pt1', 1, 'first', '{"nativeThreadRef":{"driver":"antigravity","nativeId":"native-1"}}'),
+                    ('t', 'pt2', 2, 'second', '{"nativeThreadRef":{"driver":"antigravity","nativeId":"native-2"}}'),
+                ])
+            logs = (root / 'userdata/providers/antigravity/profile/antigravity-acp/brain/native-1'
+                    / '.system_generated/logs')
+            logs.mkdir(parents=True)
+            (logs / 'transcript.jsonl').write_text(
+                '{"type":"PLANNER_RESPONSE","model":"old"}\n'
+                '{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high"}\n'
+                '{"type":"USER_INPUT","model":"ignore"}\n{"type":"PLANNER_RESPONSE"', encoding='utf-8',
+            )
+            self.assertEqual(client.inspect_native_model(root, 't', provider_thread_id='pt1'), {
+                'native_thread_id': 'native-1', 'native_model': 'gemini-4-neon-high', 'source': 'antigravity_transcript',
+            })
+            self.assertEqual(client.inspect_native_model(root, 't'), {
+                'native_thread_id': 'native-2', 'native_model': None, 'source': None,
+            })
+
     def test_projection_reads_wal_scopes_items_and_survives_unavailable_db(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -284,7 +335,7 @@ class ClientTests(unittest.TestCase):
                 CREATE TABLE projection_projects(project_id,title,workspace_root,deleted_at,archived_at);
                 INSERT INTO projection_projects VALUES('p','P','x',NULL,NULL),('other','O','y',NULL,1);
                 CREATE TABLE orchestration_v2_projection_runs(thread_id,run_id,ordinal,provider_instance_id,status,completed_at,payload_json);
-                INSERT INTO orchestration_v2_projection_runs VALUES('t','r',1,'codex','failed',NULL,'{"modelSelection":{"model":"gpt-6.2-astra"}}');
+                INSERT INTO orchestration_v2_projection_runs VALUES('t','r',1,'codex','failed',NULL,'{"modelSelection":{"model":"gpt-6.2-astra","options":[{"id":"reasoningEffort","value":"high"}]}}');
                 CREATE TABLE orchestration_v2_projection_turn_items(thread_id,run_id,type,ordinal,payload_json);
                 INSERT INTO orchestration_v2_projection_turn_items VALUES('t','r','error',1,'{"failure":{"code":"usage_limit_reached"}}'),
                 ('t','r','assistant_message',2,'{"text":"this run"}'),('t','old','assistant_message',7,'{"text":"old"}');
@@ -298,6 +349,7 @@ class ClientTests(unittest.TestCase):
                 self.assertEqual([p['project_id'] for p in client.list_active_projects(root)],['p'])
                 rt = client.inspect_thread_runtime(root,'t',run_id='r')
                 self.assertEqual((rt['run_model'],rt['assistant_text'],rt['first_user']),('gpt-6.2-astra','this run','objective'))
+                self.assertEqual(rt['run_options'], [{'id': 'reasoningEffort', 'value': 'high'}])
                 self.assertEqual(rt['subagents'][0]['child_thread_id'],'k')
                 self.assertEqual(rt['error_items'][0]['code'],'usage_limit_reached')
                 with self.assertRaises(sqlite3.OperationalError):
@@ -350,6 +402,12 @@ class DispatcherTests(unittest.TestCase):
         receipt = json.loads((Path(job['workspace'])/'completion.json').read_text(encoding='utf-8'))
         self.assertEqual(receipt['t3_thread_id'],'handoff')
         self.assertEqual(receipt['used_models'][0]['model'],'gpt-6.2-sol')
+        actual = dict(provider='codex', model='gpt-6.2-sol', options={'reasoningEffort': 'medium'})
+        self.assertEqual(receipt['model_telemetry'], {
+            'requested': dict(actual, effort='medium'),
+            'dispatched': actual,
+            'observed': dict(native_model=None, native_thread_id=None, source=None),
+        })
         fixtures.work.sync_t3(self.root)
         sends = []
         for _ in range(2):
@@ -385,13 +443,23 @@ class DispatcherTests(unittest.TestCase):
         with relay._db(self.root) as db:
             db.execute('INSERT INTO quota_pool_health VALUES(?,?,?,?,?)',(relay.GEMINI,time.time()+300,'test','t',dispatch.stamp()))
         job = self.fx.t3_job(self.cid)
-        for light,model in [(True,'gpt-6.2-sol'),(False,'gpt-6.2-astra')]:
-            provider,actual,opts = dispatch._default_launch(self.root,job,{},'antigravity','gemini-4-neon',lightweight=light)
-            self.assertEqual((provider,actual),('codex',model))
-            self.assertIn('reasoningEffort',opts['options'])
-        result = dispatch._default_launch(self.root,job,{'explicit_model':{'model':'gemini-4-neon'}},
-                                          'antigravity','gemini-4-neon',lightweight=False)
-        self.assertEqual(result,('antigravity','gemini-4-neon',{}))
+        for light, model, effort in [(True, 'gpt-6.2-sol', 'medium'), (False, 'gpt-6.2-astra', 'high')]:
+            provider, actual, opts = dispatch._default_launch(
+                self.root, job, {}, 'antigravity', 'gemini-4-neon', lightweight=light,
+            )
+            self.assertEqual((provider, actual, opts), ('codex', model, {'options': {'reasoningEffort': effort}}))
+            saved = self.fx.t3_job(self.cid)
+            self.assertEqual(saved['requested_effort'], effort)
+            self.assertEqual(json.loads(saved['requested_options_json']), opts['options'])
+
+        explicit = dict(provider='antigravity', model='gemini-4-neon', effort='xhigh', matches_defaults=True,
+                        options={'thought_level': 'xhigh'})
+        explicit_job = dict(job, route_kind='explicit_direct', requested_provider=explicit['provider'],
+                            requested_model=explicit['model'], requested_effort=explicit['effort'],
+                            requested_options_json=json.dumps(explicit['options']))
+        result = dispatch._default_launch(self.root, explicit_job, {'explicit_model': explicit},
+                                          explicit['provider'], explicit['model'], lightweight=False)
+        self.assertEqual(result, ('antigravity', 'gemini-4-neon', {'options': explicit['options']}))
 
     def test_lost_ack_recovers_only_preallocated_target(self):
         self.th.update(runtimeMode='approval-required', interactionMode='default')

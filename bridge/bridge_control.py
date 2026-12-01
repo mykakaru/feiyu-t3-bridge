@@ -70,12 +70,151 @@ def pending(limit):
         row['owner_verified']=row['routing_policy']['sender_is_owner']
     return {'messages':rows[:limit],'pending_total':len(rows),'has_more':len(rows)>limit,'queue_errors':errors,'untrusted_external_content':True}
 
+def send_owner_file(root, target, path, kind, *, call=None):
+    import chat_feedback
+    import private_files
+    import wecom_cli
+    from functools import partial
+    from identity import CLI_OWNER
+
+    call_fn = call or wecom_cli.cli_call
+    if target != CLI_OWNER or chat_feedback.destination(call_fn) != target:
+        return {'success': False, 'errmsg': 'owner_profile_mismatch'}
+    upload = partial(call_fn, upload_directory=path.parent) if call_fn is wecom_cli.cli_call else call_fn
+    media = private_files.api(upload, ['media', 'upload'], {'type': kind, 'file_path': str(path)})
+    if media.get('errcode', 0) or not media.get('media_id') or media.get('type') != kind:
+        return {**media, 'success': False, 'errmsg': media.get('errmsg') or '附件上传未确认'}
+    return private_files.api(call_fn, ['message', 'aibot', 'send'],
+                             {'chat_id': target, 'msg_type': kind, kind: {'media_id': media['media_id']}})
+
+
+def send_owner_markdown(root, text, *, chatid='', call=None):
+    """Send a markdown message to the verified owner via Feiyu (`wecom-cli`)."""
+    import chat_feedback
+    from identity import CLI_OWNER
+    import wecom_cli
+
+    target = str(chatid or '').strip()
+    if target and target != CLI_OWNER:
+        return {'success': False, 'errcode': -12, 'errmsg': 'feiyu_ask_owner_only'}
+    call_fn = call or wecom_cli.cli_call
+    try:
+        owner_id = chat_feedback.destination(call_fn)
+    except Exception as exc:
+        return {'success': False, 'errcode': -13, 'errmsg': str(exc) or 'owner_profile_mismatch'}
+    payload = {'chat_id': owner_id, 'msg_type': 'markdown', 'markdown': {'content': str(text)}}
+    return call_fn(['message', 'aibot', 'send', '--json', json.dumps(payload, ensure_ascii=False)])
+
+
+def ask_owner(root, thread_id, text, *, title='', chatid='', dry_run=False, call=None,
+              attach=(), checkpoint=False, options=()):
+    import agent_relay
+    from identity import CLI_OWNER
+    target = CLI_OWNER
+    if attach or options or checkpoint:
+        if chatid and chatid != target:
+            return {'success': False, 'errmsg': '断点与附件仅可发往主人私聊。'}
+        if not agent_relay.valid_thread_id(thread_id) or not str(text or '').strip():
+            return {'success': False, 'errmsg': '需要有效的 threadId 和正文。'}
+        return agent_relay.send_checkpoint(
+            text, attach, options, checkpoint, dry_run,
+            lambda body, choices: _ask_owner(root, thread_id, body, title=title, chatid=target, options=choices,
+                                             dry_run=dry_run, call=call),
+            lambda path, kind: send_owner_file(root, target, path, kind, call=call),
+        )
+    return _ask_owner(root, thread_id, text, title=title, chatid=chatid, dry_run=dry_run, call=call)
+
+
+def _ask_owner(root, thread_id, text, *, title='', chatid='', dry_run=False, options=(), call=None):
+    """Send an Agent-initiated message to the owner via Feiyu with embedded threadId/session code."""
+    import agent_relay
+    from identity import CLI_OWNER
+
+    root = Path(root)
+    target = str(chatid or '').strip() or CLI_OWNER
+    if target != CLI_OWNER:
+        return {'success': False, 'errcode': -12, 'errmsg': 'feiyu_ask_owner_only'}
+    ok, prep = agent_relay.prepare_outbound_ask(
+        root, thread_id, text, title=title, dry_run=dry_run,
+    )
+    if not ok:
+        return prep
+    if dry_run:
+        return {
+            'success': True,
+            'dry_run': True,
+            'errcode': 0,
+            'errmsg': 'dry_run',
+            'chatid': target,
+            'bot_channel': 'feiyu',
+            'session_code': prep['session_code'],
+            'thread_id': prep['thread_id'],
+            'title': prep['title'],
+            'footer': prep['footer'],
+            'text': prep['full_text'],
+            'registered': False,
+        }
+
+    res = send_owner_markdown(root, prep['full_text'], chatid=target, call=call)
+    registered = False
+    if res.get('success'):
+        agent_relay.register_ask(
+            root,
+            thread_id=prep['thread_id'],
+            body=prep['full_text'],
+            chatid=target,
+            session_code=prep['session_code'],
+            title=prep['title'],
+            req_id=res.get('req_id'),
+            ws_req_id=res.get('ws_req_id'),
+            msgid=res.get('msgid'),
+            bot_channel='feiyu', options=options,
+        )
+        registered = True
+    return {
+        **res,
+        'chatid': target,
+        'bot_channel': 'feiyu',
+        'session_code': prep['session_code'],
+        'thread_id': prep['thread_id'],
+        'title': prep['title'],
+        'footer': prep['footer'],
+        'registered': registered,
+    }
+
+
 def main():
     if sys.stdout is not None:sys.stdout.reconfigure(encoding='utf-8')
     p=argparse.ArgumentParser()
-    p.add_argument('action',choices=['start','status','read','stop','worker'])
+    p.add_argument('action',choices=['start','status','read','stop','worker','send','ask'])
     p.add_argument('--limit',type=int,default=10)
+    p.add_argument('--root',default=str(ROOT))
+    p.add_argument('--chatid',default='')
+    p.add_argument('--text',default='')
+    p.add_argument('--text-file',default='')
+    p.add_argument('--stdin',action='store_true')
+    p.add_argument('--thread-id',default='')
+    p.add_argument('--no-thread-id',action='store_true')
+    p.add_argument('--attach', action='append', default=[], metavar='PATH')
+    p.add_argument('--checkpoint', action='store_true')
+    p.add_argument('--option', action='append', default=[], metavar='LABEL')
+    p.add_argument('--title',default='')
+    p.add_argument('--dry-run',action='store_true')
     args=p.parse_args()
+    if args.action in ('ask', 'send'):
+        import agent_relay
+        root = Path(args.root)
+        text = agent_relay.read_cli_text(args)
+        tid = agent_relay.resolve_thread_id(args.thread_id, allow_env=not args.no_thread_id)
+        if args.action == 'ask':
+            res = ask_owner(root, tid, text, title=args.title, chatid=args.chatid, dry_run=args.dry_run,
+                            attach=args.attach, checkpoint=args.checkpoint, options=args.option)
+        elif tid:
+            res = ask_owner(root, tid, text, title=args.title, chatid=args.chatid, dry_run=args.dry_run)
+        else:
+            res = send_owner_markdown(root, text, chatid=args.chatid)
+        print(json.dumps(res, ensure_ascii=False))
+        return 0 if res.get('success') else 1
     from win_runtime import SingleInstance
     guard = SingleInstance('Receiver'+args.action, ROOT) if args.action in ('start','worker') else nullcontext()
     with guard as instance:

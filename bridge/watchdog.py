@@ -481,7 +481,7 @@ def _supervise_component(
             # Faster first retry for dead processes
             if comp_state['attempts'] == 1 and not force_kill:
                 backoff = 8
-            comp_state['retry_at'] = now + backoff
+            restart_mono = time.monotonic()
             comp_state['last_restart_at'] = stamp()
             try:
                 started_proc, killed = _restart_component(root, comp_name, force_kill=force_kill)
@@ -490,6 +490,8 @@ def _supervise_component(
                     comp_state['last_killed_pids'] = killed
             except OSError as exc:
                 comp_state['recovery_blocker'] = f'spawn_failed:{type(exc).__name__}'
+            elapsed = max(0.0, time.monotonic() - restart_mono)
+            comp_state['retry_at'] = now + elapsed + backoff
 
     # Escalate to T3 self-healing when local recovery isn't enough
     if _should_escalate_t3(health, int(comp_state.get('attempts', 0)), bad_duration):

@@ -1,11 +1,11 @@
 """End-to-end and unit tests for Agent-to-Owner WeCom ask & reply relay."""
 from __future__ import annotations
+
 import sys as _sys
 from pathlib import Path as _Path
 _BRIDGE_DIR = str(_Path(__file__).resolve().parent.parent / 'bridge')
 if _BRIDGE_DIR not in _sys.path:
     _sys.path.insert(0, _BRIDGE_DIR)
-
 import hashlib
 import json
 from pathlib import Path
@@ -25,7 +25,7 @@ import private_bot_control
 import t3_client
 import t3_dispatch
 
-OWNER_WS = 'U_OWNER_0001'
+OWNER_WS = 'U_FIXTURE_0001'
 OTHER_USER = 'Colleague999'
 
 FAKE_CATALOG = {
@@ -112,6 +112,159 @@ class AgentRelayTests(unittest.TestCase):
         }
         self.put('queue/' + hashlib.sha256(mid.encode()).hexdigest() + '.json', row)
         return row
+
+    def test_checkpoint_history_selection_and_attachment_delivery(self):
+        tid = 'mcp:checkpoint-case'
+        image = self.root / '候选.png'
+        image.write_bytes(b'fixture-png')
+        cards = []
+        def capture(root, target, text, **kwargs):
+            cards.append(text)
+            return {'success': True, 'errcode': 0, 'req_id': f'checkpoint-{len(cards)}'}
+        with patch.object(private_bot_control, 'send_markdown', side_effect=capture), \
+             patch.object(private_bot_control, 'send_file', return_value={'success': True}) as send_file:
+            for opts in [('提交','搁置'),('新一轮','其他')]:
+                result = private_bot_control.ask_owner(self.root, tid, '下一步？', checkpoint=True, options=opts, attach=[image])
+                self.assertTrue(result['registered'])
+                self.assertIn('[B] '+opts[1], cards[-1])
+                send_file.assert_called_with(self.root, OWNER_WS, image.resolve(), media_type='image')
+        with patch.object(t3_client, 'show_thread', return_value={'thread': {'archived': False}}), \
+             patch.object(t3_client, 'send_message', return_value={'exit_code':0,'thread_id':tid}) as forward:
+            for i, (reply, want) in enumerate([('A','A（提交）'), ('选B','B（搁置）'), ('2','B（搁置）'), ('A，顺便复查','A（提交），顺便复查')]):
+                self.drop_msg(f'answer-{i}',reply,quotes=[cards[0]])
+                work.reconcile(self.root)
+                self.assertIn('【主人回复原文】\n主人选择：'+want, forward.call_args.args[2])
+        with work.db(self.root) as c:
+            self.assertEqual(json.loads(c.execute('SELECT options_json FROM agent_outbound_asks ORDER BY id').fetchone()[0]), ['提交','搁置'])
+
+    def test_private_bot_rendered_checkpoint_repeated_quotes(self):
+        fixture = Path(__file__).with_name('test_fixtures') / 'private_bot_checkpoint_25.json'
+        card = json.loads(fixture.read_text(encoding='utf-8'))
+        def register(body, options, **kwargs):
+            return agent_relay.register_ask(
+                self.root, thread_id=card['thread_id'], session_code=card['session_code'],
+                chatid=OWNER_WS, body=body, options=options, **kwargs)['id']
+
+        ask_id = register(card['body'], card['options'])
+        other = card['body'].replace(card['options'][0], '新一轮选项')
+        register(other, ['新一轮选项', *card['options'][1:]])
+        register(card['body'], ['另一渠道'], bot_channel='feiyu')
+        with patch.object(t3_client, 'show_thread', return_value={'thread': {'archived': False}}), \
+             patch.object(t3_client, 'send_message', return_value={'exit_code': 0}) as send:
+            for reply in card['replies']:
+                self.drop_msg(reply['mid'], reply['text'], quotes=[card['quote']])
+            work.reconcile(self.root)
+            work.reconcile(self.root)
+            self.assertEqual(send.call_count, 2)
+        with work.db(self.root) as c:
+            rows = c.execute('SELECT mid, ask_id, thread_id, reply_text FROM agent_relay_forwards')
+            self.assertEqual(set(map(tuple, rows)), {
+                (r['mid'], ask_id, card['thread_id'], r['text']) for r in card['replies']
+            })
+
+        short = card['quote'].split('[A]')[0].rstrip() + '…'
+        for quotes, expected in (
+            ([card['quote'], card['quote']], ask_id),
+            ([short, card['quote']], ask_id),
+            ([card['quote'], short], ask_id),
+            ([short], 'ambiguous_checkpoint'),
+            ([card['quote'], other], 'ambiguous_checkpoint'),
+            ([other, card['quote']], 'ambiguous_checkpoint'),
+            ([card['quote'].replace('A-E8E1', 'A-0000')], 'unknown_checkpoint'),
+        ):
+            with self.subTest(expected=expected), work.db(self.root) as c:
+                raw = self.drop_msg('check', '1', quotes=quotes)
+                result = agent_relay.match_reply(c, self.root, work.summarize(self.root, raw))
+                self.assertEqual(result.get('error', result.get('ask_id')), expected)
+                if expected == ask_id:
+                    self.assertIn(card['options'][0], result['reply_text'])
+
+    def test_rendered_checkpoint_retransmission_and_channel_scope(self):
+        body = '断点确认\n- 查看 SM_Ladder_01\n[A] 是\n[B] 否'
+        args = dict(thread_id='th-repeat', body=body, chatid=OWNER_WS, options=['是', '否'])
+        agent_relay.register_ask(self.root, **args)
+        latest = agent_relay.register_ask(self.root, **args)
+        prefix = '断点确认\r\n· 查看 SMLadder01…'
+        with work.db(self.root) as c:
+            for channel, expected in [('private_bot', latest['id']), ('feiyu', 'unknown_checkpoint')]:
+                raw = self.drop_msg('resend', 'B', quotes=[prefix], bot_channel=channel)
+                result = agent_relay.match_reply(c, self.root, work.summarize(self.root, raw))
+                self.assertEqual(result.get('error', result.get('ask_id')), expected)
+
+    def test_clarification_quote_round_and_conflicts(self):
+        item = {'bot_channel': 'private_bot', 'chatid': OWNER_WS, 'sender': OWNER_WS, 'chattype': 'single'}
+        rows = [dict(qid='Q-1234', case_id='w_0000001'), dict(qid='Q-5678', case_id='w_0000002')]
+        cards = [f"断点确认〔{row['case_id'][-7:]}〕（编号 {row['qid']}）" for row in rows]
+        stale = cards[0].replace('Q-1234', 'Q-9999')
+        with patch.object(clarifications, '_open_clarifications_for_intake', return_value=rows):
+            for quotes, expected in [([cards[0]] * 2, 'quote_qid'), (cards, 'conflicting_quotes'),
+                                     ([stale], None), ([stale, cards[0]], 'conflicting_quotes'),
+                                     ([cards[0], '断点确认\n另一个 Agent 问题'], 'conflicting_quotes')]:
+                row, _, kind = clarifications._match_open_target(None, item, '1', quotes)
+                self.assertEqual(kind, expected)
+                self.assertEqual(row, rows[0] if expected == 'quote_qid' else None)
+
+    def test_render_collision_and_mixed_agent_quotes(self):
+        for body in ['断点确认\n选 SM_01？', '断点确认\n选 SM01？', '确认普通问题甲', '确认普通问题乙']:
+            agent_relay.register_ask(self.root, thread_id='th-1234', body=body, chatid=OWNER_WS)
+        for quotes, expected in [
+            (['断点确认\n选 SM01？'], 'ambiguous_checkpoint'),
+            (['确认普通问题甲', '确认普通问题乙'], 'conflicting_quotes'),
+            (['确认普通问题甲'] * 2, 'quote_registered_body'),
+        ]:
+            with work.db(self.root) as c:
+                raw = self.drop_msg('mixed', '好的', quotes=quotes)
+                hit = agent_relay.match_reply(c, self.root, work.summarize(self.root, raw))
+                self.assertEqual(hit.get('error', hit.get('match_kind')), expected)
+
+    def test_checkpoint_migration_preserves_historical_asks_and_matches_only_unique_prefix(self):
+        with work.db(self.root, True) as c:
+            agent_relay.install(c)
+            c.execute("ALTER TABLE agent_outbound_asks DROP COLUMN options_json")
+            c.execute("""INSERT INTO agent_outbound_asks(req_id,session_code,thread_id,chatid,body,body_sha256,created_at)
+                         VALUES ('old','A-0123','thread-old','owner','original','sha',1)""")
+            agent_relay.install(c)
+            agent_relay.install(c)
+            self.assertEqual(c.execute("SELECT options_json FROM agent_outbound_asks WHERE req_id='old'").fetchone()[0],'[]')
+        bodies = []
+        with patch.object(private_bot_control,'send_markdown',side_effect=lambda r,t,b,**kw: (bodies.append(b) or {'success':True})):
+            for opts in [['选甲','选乙'],['新版本甲','新版本乙']]:
+                private_bot_control.ask_owner(self.root,'th-1234','用哪个？',options=opts)
+        for quote,expected in [(bodies[0].split('——')[0].rstrip(),'主人选择：B（选乙）'),('断点确认\n用哪个？','ambiguous_checkpoint')]:
+            raw = self.drop_msg('match','2',quotes=[quote])
+            with work.db(self.root) as c:
+                result = agent_relay.match_reply(c,self.root,work.summarize(self.root,raw))
+                self.assertEqual(result.get('error',result.get('reply_text')),expected)
+
+    def test_checkpoint_bundle_preflight_and_feiyu_cli(self):
+        import bridge_control
+        from private_files import WECOM_FILE_MAX_BYTES
+        video = self.root/'大视频.mp4'
+        with video.open('wb') as f:
+            f.truncate(WECOM_FILE_MAX_BYTES+1)
+        with patch.object(private_bot_control,'send_file') as send, patch.object(private_bot_control,'send_markdown') as card:
+            res = private_bot_control.ask_owner(self.root,'th-check','查看',attach=[video],options=['通过'])
+            self.assertFalse(res['success'])
+            self.assertIn('视频',res['errmsg'])
+            send.assert_not_called()
+            card.assert_not_called()
+        small = self.root/'对比.png'
+        small.write_bytes(b'fixture')
+        with patch.object(bridge_control, 'send_owner_file', return_value={'success': True}) as files, \
+             patch.object(bridge_control, 'send_owner_markdown', return_value={'success': True}) as markdown:
+            res = bridge_control.ask_owner(self.root, 'th-check', '选择方向', attach=[small], options=['放大','保持'])
+            self.assertTrue(res['registered'])
+            self.assertIn('[B] 保持',markdown.call_args.args[1])
+            files.assert_called_once()
+        for script, action in [('private_bot_control.py','send-file'),('bridge_control.py','ask'),('private_bot_control.py','ask')]:
+            args = [sys.executable,str(Path(_BRIDGE_DIR) / script),action,'--root',str(self.root),
+                    '--attach',str(small),'--dry-run']
+            if action=='ask':
+                args += ['--thread-id','th-test','--text','选一个','--checkpoint','--option','候选甲','--option','候选乙']
+            res=json.loads(subprocess.run(args, capture_output=True,encoding='utf-8',check=True).stdout)
+            self.assertTrue(res['success'])
+            if action=='ask':
+                self.assertIn('[B] 候选乙',res['text'])
 
     def test_outbound_ask_cli_multiline_chinese_quotes_and_reuse_session_code(self):
         tid = 'mcp:ebb0d9b2-b598-4c60-815b-3f7f55ad8672'
@@ -388,6 +541,107 @@ class AgentRelayTests(unittest.TestCase):
 
         self.assertEqual(len(sent), 1)
         self.assertEqual(sent[0][0], tid)
+
+    def test_auto_env_thread_id_for_private_bot_and_feiyu_and_session_id_quote(self):
+        import os
+        import bridge_control
+
+        tid = '3b9f1111-2222-3333-4444-555566667777'
+        env = dict(os.environ, T3CODE_THREAD_ID=tid)
+
+        # 1. private_bot_control.py send without --thread-id auto-attaches T3CODE_THREAD_ID
+        pb_proc = subprocess.run(
+            [
+                sys.executable,
+                str(Path(_BRIDGE_DIR) / 'private_bot_control.py'),
+                'send',
+                '--root', str(self.root),
+                '--text', '本地线程通过克劳德汇报进度',
+                '--dry-run',
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding='utf-8',
+            check=True,
+        )
+        pb_dry = json.loads(pb_proc.stdout)
+        self.assertTrue(pb_dry['success'])
+        self.assertEqual(pb_dry['thread_id'], tid)
+        self.assertIn(f'threadId: {tid}', pb_dry['text'])
+
+        # 2. bridge_control.py send without --thread-id auto-attaches T3CODE_THREAD_ID for Feiyu
+        fy_proc = subprocess.run(
+            [
+                sys.executable,
+                str(Path(_BRIDGE_DIR) / 'bridge_control.py'),
+                'send',
+                '--root', str(self.root),
+                '--text', '本地线程通过大肥鱼汇报进度',
+                '--dry-run',
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding='utf-8',
+            check=True,
+        )
+        fy_dry = json.loads(fy_proc.stdout)
+        self.assertTrue(fy_dry['success'])
+        self.assertEqual(fy_dry['bot_channel'], 'feiyu')
+        self.assertEqual(fy_dry['thread_id'], tid)
+        self.assertIn(f'threadId: {tid}', fy_dry['text'])
+
+        # 3. bridge_control.ask_owner sends via wecom-cli, registers bot_channel='feiyu', and Feiyu reply routes back
+        cli_calls = []
+
+        def fake_cli(args):
+            cli_calls.append(args)
+            if args[:2] == ['identity', 'whoami']:
+                return {'extra_identity_context': f'授权真人用户身份：\n名字：测试\nID：{CLI_OWNER}\n'}
+            return {'success': True, 'errcode': 0}
+
+        ask = bridge_control.ask_owner(self.root, tid, '请看大肥鱼这边的确认项', title='本地Feiyu线程', call=fake_cli)
+        self.assertTrue(ask['success'])
+        self.assertTrue(ask['registered'])
+        self.assertEqual(ask['bot_channel'], 'feiyu')
+        sent_json = json.loads(cli_calls[1][4])
+        sent_body = sent_json['markdown']['content']
+        self.assertIn(f'threadId: {tid}', sent_body)
+
+        # Verify --no-thread-id opts out cleanly
+        opt_out_proc = subprocess.run(
+            [
+                sys.executable,
+                str(Path(_BRIDGE_DIR) / 'private_bot_control.py'),
+                'ask',
+                '--root', str(self.root),
+                '--text', '无ID测试',
+                '--no-thread-id',
+                '--dry-run',
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding='utf-8',
+        )
+        self.assertEqual(opt_out_proc.returncode, 1)
+        self.assertEqual(json.loads(opt_out_proc.stdout)['errmsg'], 'invalid_thread_id')
+
+        self.drop_msg('m_feiyu_reply', '大肥鱼这边也确认按A做', quotes=[sent_body], bot_channel='feiyu')
+        # Also verify quoting a manual message with 会话ID：<tid> (no 7-digit prefix) routes cleanly
+        self.drop_msg('m_session_id_reply', '按这个继续', quotes=[f'汇报完成\n\n会话ID：{tid}'], bot_channel='private_bot')
+
+        forwarded = []
+        with patch.object(t3_client, 'show_thread', return_value={'thread': {'threadId': tid, 'archived': False, 'status': 'idle'}}), \
+             patch.object(t3_client, 'send_message', side_effect=lambda r, t, m, **kw: (forwarded.append((t, m)), {'exit_code': 0, 'thread_id': t, 'run_id': 'r4'})[1]):
+            work.reconcile(self.root)
+
+        self.assertEqual(len(forwarded), 2)
+        self.assertEqual(forwarded[0][0], tid)
+        self.assertIn('经大肥鱼自动转交', forwarded[0][1])
+        self.assertEqual(forwarded[1][0], tid)
+        self.assertIn('按这个继续', forwarded[1][1])
 
 
 if __name__ == '__main__':

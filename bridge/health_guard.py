@@ -236,7 +236,10 @@ def run_once(root=ROOT, *, force_services=None):
         def _recover_daemon():
             attempted.add('bridge_daemon')
             st = _read_json(root / 'bridge-daemon-status.json')
-            if _age(st) >= 45.0 and pid_alive(st.get('pid')) is True:
+            ds = _read_json(root / 'local-dispatch-status.json')
+            stale = _age(st) >= 45.0 or _age(ds) >= 45.0
+            live_pid = pid_alive(st.get('pid')) is True or pid_alive(ds.get('pid')) is True
+            if stale and live_pid:
                 terminate_matching_processes(root, ['bridge_daemon.py'])
             actions.append(_run_start(py, root, 'bridge_daemon.py', timeout=30))
 

@@ -1,12 +1,12 @@
 """Unit tests for Feiyu Bridge high-availability watchdog, stall detection,
 job-escaped delegation, and T3 self-healing escalation."""
 from __future__ import annotations
+
 import sys as _sys
 from pathlib import Path as _Path
 _BRIDGE_DIR = str(_Path(__file__).resolve().parent.parent / 'bridge')
 if _BRIDGE_DIR not in _sys.path:
     _sys.path.insert(0, _BRIDGE_DIR)
-
 from datetime import datetime, timezone
 import json
 import os
@@ -33,7 +33,7 @@ class SelfHealAndWatchdogTests(unittest.TestCase):
         (self.root / 'queue').mkdir()
         (self.root / 't3-bridge-config.json').write_text(json.dumps({
             't3_project_id': 'proj-feiyu-test',
-            'escalation_model': {'provider': 'antigravity', 'model': 'gemini-4-neon', 'effort': 'xhigh'},
+            't3_home': str(self.root / 'fixture-home'),
         }), encoding='utf-8')
 
     def tearDown(self):
@@ -153,8 +153,9 @@ class SelfHealAndWatchdogTests(unittest.TestCase):
         now = 1795260000.0
         launched = []
 
-        def fake_start(root, project_id, provider, model, title, prompt, *, wait=False, timeout=60):
-            launched.append({'project_id': project_id, 'provider': provider, 'model': model, 'title': title, 'wait': wait})
+        def fake_start(root, project_id, provider, model, title, prompt, *, wait=False, timeout=60, options=None):
+            launched.append({'project_id': project_id, 'provider': provider, 'model': model,
+                             'title': title, 'wait': wait, 'options': options})
             return {'exit_code': 0, 'thread_id': f'tid-{len(launched)}'}
 
         ok_server = lambda root: {'ok': True, 'reason': 'ready'}
@@ -170,6 +171,11 @@ class SelfHealAndWatchdogTests(unittest.TestCase):
         self.assertTrue(r1['triggered'])
         self.assertEqual(r1['thread_id'], 'tid-1')
         self.assertFalse(launched[0]['wait'])
+        expected = dict(provider='antigravity', model='gemini-4-neon', effort='high', options={'thought_level': 'high'})
+        self.assertEqual(launched[0]['options'], expected['options'])
+        self.assertEqual({key: r1[key] for key in expected}, expected)
+        history = json.loads((self.root / t3_self_heal.STATE_FILE).read_text(encoding='utf-8'))['history']
+        self.assertEqual({key: history[-1][key] for key in expected}, expected)
 
         # 3. Within global cooldown (600s) -> blocked even for another component
         r2 = t3_self_heal.maybe_trigger(self.root, 'private_bot', 'disconnected', now=now + 120, start_thread_fn=fake_start, server_status_fn=ok_server)
@@ -363,6 +369,211 @@ class SelfHealAndWatchdogTests(unittest.TestCase):
             mock_heal.assert_called_once()
             self.assertIn('diagnostics', rep)
             self.assertIn('bridge_daemon', rep['diagnostics'])
+
+    def test_12_bridge_daemon_start_waits_for_fresh_daemon_and_dispatch_heartbeats(self):
+        import bridge_daemon
+        t0 = 1795261000.0
+        stale_daemon = {'pid': 1111, 'state': 'running', 'updated_at': _iso(t0 - 10)}
+        stale_disp = {'pid': 1111, 'state': 'running', 'updated_at': _iso(t0 - 40)}
+        fresh_daemon = {'pid': 2222, 'state': 'running', 'updated_at': _iso(t0 + 0.5)}
+        fresh_disp = {'pid': 2222, 'state': 'running', 'updated_at': _iso(t0 + 0.7)}
+        (self.root / 'bridge-daemon-status.json').write_text(json.dumps(stale_daemon), encoding='utf-8')
+        (self.root / 'local-dispatch-status.json').write_text(json.dumps(stale_disp), encoding='utf-8')
+
+        poll_n = {'i': 0}
+
+        def fake_sleep(_sec):
+            poll_n['i'] += 1
+            if poll_n['i'] == 2:
+                (self.root / 'bridge-daemon-status.json').write_text(json.dumps(fresh_daemon), encoding='utf-8')
+            elif poll_n['i'] == 3:
+                (self.root / 'local-dispatch-status.json').write_text(json.dumps(fresh_disp), encoding='utf-8')
+
+        is_running_seq = iter([False, True, True, True, True])
+        with patch.object(bridge_daemon, 'is_running', side_effect=lambda r: next(is_running_seq, True)), \
+             patch.object(bridge_daemon, '_spawn_detached', return_value=('spawned', MagicMock())), \
+             patch.object(bridge_daemon.time, 'time', return_value=t0), \
+             patch.object(bridge_daemon.time, 'sleep', side_effect=fake_sleep):
+            res = bridge_daemon.start(self.root)
+            self.assertTrue(res['running'])
+            self.assertEqual(res['pid'], 2222)
+            self.assertEqual(poll_n['i'], 3)
+
+    def test_13_supervise_backoff_accounts_for_slow_force_kill_duration(self):
+        comp_state = {'bad_since': 1795260000.0}
+        restarts = {'bridge_daemon': None}
+        snap = {'bridge_daemon': {'health': 'dead_or_stale'}}
+        now = 1795260060.0
+        mono_seq = iter([100.0, 115.0])  # Simulate 15s spent in slow PowerShell force-kill
+
+        with patch.object(watchdog, 'pid_alive', return_value=True), \
+             patch.object(watchdog, '_restart_component', return_value=(MagicMock(), [8888])), \
+             patch.object(watchdog.time, 'monotonic', side_effect=lambda: next(mono_seq)):
+            watchdog._supervise_component(self.root, 'bridge_daemon', comp_state, 'dead_or_stale', 8888, now, restarts, snap)
+            # retry_at must be now + 15s elapsed + 10s backoff = now + 25s, never already expired
+            self.assertGreaterEqual(comp_state['retry_at'], now + 25.0)
+
+    def test_14_pending_expiry_sweep_skips_native_write_lock_when_no_stale_legacy_jobs(self):
+        import business_queue
+        import pending_expiry
+        import t3_dispatch
+
+        business_queue.initialize(self.root)
+        with t3_dispatch.db(self.root) as nconn:
+            nconn.execute(
+                'CREATE TABLE IF NOT EXISTS jobs(msgid TEXT PRIMARY KEY, kind TEXT, state TEXT, status TEXT, updated TEXT, '
+                + ', '.join(f'{k} TEXT' for k in pending_expiry.START_FIELDS)
+                + ')'
+            )
+            nconn.commit()
+        with business_queue.db(self.root, True) as c:
+            c.execute("INSERT INTO cases(id,anchor,chat,sender,at,epoch,title,mode,expected,category,note,updated) VALUES('w_old','a1','c1','s1','2026-01-01T00:00:00Z',1000,'t','t3',0,'expired','',1000)")
+            c.execute("INSERT INTO observations(case_id,source,at,detail) VALUES('w_old',?,1000,'{}')", (pending_expiry.AUDIT,))
+
+        # Hold a write lock on local-tasks.sqlite3 from a separate connection; sweep must NOT block or fail
+        locker = sqlite3.connect(self.root / 'local-tasks.sqlite3', timeout=1)
+        try:
+            locker.execute('BEGIN IMMEDIATE')
+            with business_queue.db(self.root, True) as c:
+                c.execute('PRAGMA busy_timeout=100')
+                self.assertEqual(pending_expiry.sweep(c, self.root, now=2000.0), 0)
+        finally:
+            locker.rollback()
+            locker.close()
+
+    def test_15_health_guard_force_kills_daemon_when_dispatch_heartbeat_stale(self):
+        import health_guard
+        now = time.time()
+        # bridge-daemon-status.json is fresh (2s), but local-dispatch-status.json is stale (95s)
+        (self.root / 'bridge-daemon-status.json').write_text(
+            json.dumps({'pid': 42424, 'state': 'running', 'updated_at': _iso(now - 2)}), encoding='utf-8',
+        )
+        (self.root / 'local-dispatch-status.json').write_text(
+            json.dumps({'pid': 42424, 'state': 'running', 'updated_at': _iso(now - 95)}), encoding='utf-8',
+        )
+        killed_calls = []
+
+        def fake_kill(root, markers, **kwargs):
+            killed_calls.append(list(markers))
+            return [42424]
+
+        def fake_start(py, root, script, **kwargs):
+            if script == 'bridge_daemon.py':
+                fresh = _iso(time.time())
+                (self.root / 'bridge-daemon-status.json').write_text(
+                    json.dumps({'pid': 52525, 'state': 'running', 'updated_at': fresh}), encoding='utf-8',
+                )
+                (self.root / 'local-dispatch-status.json').write_text(
+                    json.dumps({'pid': 52525, 'state': 'running', 'updated_at': fresh}), encoding='utf-8',
+                )
+            return {'script': script, 'exit': 0, 'stdout': '{"running": true}'}
+
+        with patch.object(health_guard, '_ensure_tray', return_value={'service': 'WecomBridge.exe', 'action': 'healthy'}), \
+             patch.object(health_guard, '_is_receiver_healthy', return_value=True), \
+             patch.object(health_guard, '_is_watchdog_healthy', return_value=True), \
+             patch.object(health_guard, 'pid_alive', return_value=True), \
+             patch.object(health_guard, 'terminate_matching_processes', side_effect=fake_kill), \
+             patch.object(health_guard, '_run_start', side_effect=fake_start), \
+             patch.object(health_guard.t3_self_heal, 'maybe_trigger') as mock_heal, \
+             patch.object(health_guard.time, 'sleep'):
+            rep = health_guard.run_once(self.root)
+            self.assertEqual(killed_calls, [['bridge_daemon.py']])
+            self.assertEqual(rep['still_bad'], [])
+            mock_heal.assert_not_called()
+
+    def test_16_t3_dispatch_serve_keeps_heartbeat_alive_while_auto_archive_blocks(self):
+        import threading
+        import t3_dispatch
+
+        stop = threading.Event()
+        archive_started = threading.Event()
+        release_archive = threading.Event()
+        heartbeats = []
+
+        def blocking_archive(_root):
+            archive_started.set()
+            release_archive.wait(5.0)
+            return {'triage_archived': [], 'archived': [], 'postponed': []}
+
+        orig_atomic = t3_dispatch._atomic
+
+        def track_atomic(path, text):
+            if Path(path).name == 'local-dispatch-status.json':
+                heartbeats.append(time.monotonic())
+                if len(heartbeats) >= 3 and archive_started.is_set():
+                    stop.set()
+                    release_archive.set()
+            return orig_atomic(path, text)
+
+        class FastSignal:
+            def __init__(self, _root):
+                pass
+            def wait(self, _seconds):
+                time.sleep(0.02)
+                return False
+            def close(self):
+                pass
+
+        with patch.object(t3_dispatch, 'T3Signal', FastSignal), \
+             patch.object(t3_dispatch, 'sweep_auto_archive', side_effect=blocking_archive), \
+             patch.object(t3_dispatch.quota_relay, 'sweep_all_t3_threads'), \
+             patch.object(t3_dispatch, 'reconcile'), \
+             patch.object(t3_dispatch, 'tick', return_value=False), \
+             patch.object(t3_dispatch.t3_client, 'server_status', return_value={'ok': True, 'reason': 'ready', 'port': 3773}), \
+             patch.object(t3_dispatch, '_atomic', side_effect=track_atomic):
+            t3_dispatch.serve(stop, self.root)
+
+        self.assertTrue(archive_started.is_set())
+        self.assertGreaterEqual(len(heartbeats), 3)
+
+    def test_17_concurrent_maybe_trigger_launches_only_one_heal_thread(self):
+        import threading
+
+        entered_launcher = threading.Event()
+        release_launcher = threading.Event()
+        launch_calls = []
+
+        def slow_launcher(root, project_id, provider, model, title, prompt, **kwargs):
+            launch_calls.append(title)
+            entered_launcher.set()
+            release_launcher.wait(5.0)
+            return {'exit_code': 0, 'thread_id': 'mcp:heal-concurrent-1'}
+
+        results = {}
+
+        def call_trigger(comp):
+            results[comp] = t3_self_heal.maybe_trigger(
+                self.root,
+                comp,
+                'dead_or_stale',
+                now=1796094289.0,
+                start_thread_fn=slow_launcher,
+                server_status_fn=lambda _r: {'ok': True, 'reason': 'ready'},
+                is_thread_running_fn=lambda _r, _tid: False,
+            )
+
+        t1 = threading.Thread(target=call_trigger, args=('feiyu_receiver',))
+        t1.start()
+        self.assertTrue(entered_launcher.wait(3.0))
+
+        t2 = threading.Thread(target=call_trigger, args=('bridge_daemon',))
+        t2.start()
+        t2.join(timeout=3.0)
+        self.assertFalse(t2.is_alive())
+        self.assertEqual(results['bridge_daemon']['triggered'], False)
+        self.assertEqual(results['bridge_daemon']['status'], 'concurrent_trigger_in_progress')
+
+        release_launcher.set()
+        t1.join(timeout=3.0)
+        self.assertFalse(t1.is_alive())
+        self.assertEqual(results['feiyu_receiver']['triggered'], True)
+        self.assertEqual(results['feiyu_receiver']['status'], 'triggered')
+        self.assertEqual(len(launch_calls), 1)
+
+        saved = json.loads((self.root / t3_self_heal.STATE_FILE).read_text(encoding='utf-8'))
+        self.assertEqual(saved['daily_count'], 1)
+        self.assertEqual(saved['active_thread_id'], 'mcp:heal-concurrent-1')
+        self.assertEqual(len(saved['history']), 1)
 
 
 if __name__ == '__main__':

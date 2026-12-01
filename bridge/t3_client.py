@@ -112,25 +112,36 @@ def list_active_projects(root):
                  'workspace_root': cfg.get('tasks_root', '')}] if cfg.get('t3_project_id') else []
 
 
-def inspect_thread_runtime(root, thread_id, *, run_id=None):
+def inspect_thread_runtime(root, thread_id, *, run_id=None, active_only=False):
     snapshot = dict(error_items=[], subagents=[], run_model=None, run_provider=None,
-                    run_status=None, assistant_text='', first_user='', thread={})
+                    run_options=None, provider_thread_id=None,
+                    run_status=None, run_requested_at=None, last_turn_item_at=None,
+                    last_completed_at=None, subagent_last_activity_at=None,
+                    assistant_text='', first_user='', thread={})
     try:
         with contextlib.closing(_projection(root)) as conn:
             conn.execute('BEGIN')
             query = 'SELECT * FROM orchestration_v2_projection_runs WHERE thread_id=?'
             args = [thread_id]
+            if active_only:
+                query += " AND status IN ('running','starting','preparing')"
             if run_id:
                 query += ' AND run_id=?'
                 args.append(run_id)
             row = conn.execute(query + ' ORDER BY ordinal DESC LIMIT 1', args).fetchone()
             if row:
+                row_keys = set(row.keys())
                 payload = json.loads(row['payload_json'])
                 selection = payload.get('modelSelection') or {}
                 run_id = row['run_id']
                 snapshot.update(run_id=run_id, run_model=selection.get('model') or payload.get('model'),
                                 run_provider=row['provider_instance_id'] or selection.get('instanceId'),
-                                run_status=row['status'], completed_at=row['completed_at'])
+                                run_options=selection.get('options'),
+                                provider_thread_id=payload.get('providerThreadId') or (
+                                    row['provider_thread_id'] if 'provider_thread_id' in row_keys else None),
+                                run_status=row['status'],
+                                run_requested_at=row['requested_at'] if 'requested_at' in row_keys else None,
+                                completed_at=row['completed_at'] if 'completed_at' in row_keys else None)
                 items = conn.execute(
                     "SELECT payload_json FROM orchestration_v2_projection_turn_items "
                     "WHERE thread_id=? AND run_id=? AND type='error' ORDER BY ordinal DESC LIMIT 16",
@@ -139,17 +150,50 @@ def inspect_thread_runtime(root, thread_id, *, run_id=None):
                 snapshot['user_stopped'] = bool(conn.execute(
                     "SELECT 1 FROM orchestration_v2_projection_turn_items WHERE thread_id=? AND run_id=? "
                     "AND type='run_interrupt_request' LIMIT 1", (thread_id, run_id)).fetchone())
+                try:
+                    last_item = conn.execute(
+                        "SELECT MAX(updated_at) FROM orchestration_v2_projection_turn_items "
+                        "WHERE thread_id=? AND run_id=?", (thread_id, run_id)).fetchone()
+                    snapshot['last_turn_item_at'] = last_item[0] if last_item else None
+                except sqlite3.OperationalError:
+                    snapshot['last_turn_item_at'] = None
                 last = conn.execute(
                     "SELECT substr(json_extract(payload_json,'$.text'),-800) FROM orchestration_v2_projection_turn_items "
                     "WHERE thread_id=? AND run_id=? AND type='assistant_message' ORDER BY ordinal DESC LIMIT 1",
                     (thread_id, run_id)).fetchone()
                 snapshot['assistant_text'] = (last[0] or '') if last else ''
+            try:
+                last_done = conn.execute(
+                    "SELECT MAX(completed_at) FROM orchestration_v2_projection_runs "
+                    "WHERE thread_id=? AND status='completed'", (thread_id,)).fetchone()
+                snapshot['last_completed_at'] = last_done[0] if last_done else None
+            except sqlite3.OperationalError:
+                snapshot['last_completed_at'] = None
+            subagent_times = []
             for child in conn.execute('SELECT * FROM orchestration_v2_projection_subagents WHERE thread_id=?',
                                       (thread_id,)):
-                snapshot['subagents'].append(dict(child_thread_id=child['child_thread_id'],
+                child_keys = set(child.keys())
+                child_tid = child['child_thread_id']
+                child_status = str(child['status'] or '').lower()
+                snapshot['subagents'].append(dict(child_thread_id=child_tid,
                     provider=child['provider_instance_id'], status=child['status'],
                     completion_delivery_state=child['completion_delivery_state'],
                     title=json.loads(child['payload_json']).get('title')))
+                if child_status in ('running', 'starting', 'preparing', 'queued', 'waiting', 'waiting_for_children'):
+                    for col in ('updated_at', 'started_at'):
+                        if col in child_keys and child[col]:
+                            subagent_times.append(str(child[col]))
+                    if child_tid:
+                        try:
+                            c_last = conn.execute(
+                                'SELECT MAX(updated_at) FROM orchestration_v2_projection_turn_items WHERE thread_id=?',
+                                (child_tid,)).fetchone()
+                            if c_last and c_last[0]:
+                                subagent_times.append(str(c_last[0]))
+                        except sqlite3.OperationalError:
+                            pass
+            if subagent_times:
+                snapshot['subagent_last_activity_at'] = max(subagent_times)
             th = conn.execute('SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id=?',
                               (thread_id,)).fetchone()
             if th:
@@ -161,6 +205,55 @@ def inspect_thread_runtime(root, thread_id, *, run_id=None):
     except (OSError, ValueError, sqlite3.Error):
         pass
     return snapshot
+
+
+def inspect_native_model(root, thread_id, *, provider_thread_id=None):
+    """Read the Antigravity transcript associated with a projected provider thread."""
+    observed = dict(native_model=None, native_thread_id=None, source=None)
+    if not thread_id:
+        return observed
+    try:
+        with contextlib.closing(_projection(root)) as conn:
+            query = ('SELECT payload_json FROM orchestration_v2_projection_provider_threads '
+                     'WHERE thread_id=?')
+            args = [thread_id]
+            if provider_thread_id:
+                query += ' AND provider_thread_id=?'
+                args.append(provider_thread_id)
+            row = conn.execute(query + ' ORDER BY last_run_ordinal DESC, updated_at DESC LIMIT 1', args).fetchone()
+        if row is None:
+            return observed
+        ref = json.loads(row[0]).get('nativeThreadRef') or {}
+        native_id = ref.get('nativeId')
+        if ref.get('driver') != 'antigravity' or not isinstance(native_id, str) or not re.fullmatch(r'[\w-]+', native_id, re.ASCII):
+            return observed
+
+        observed['native_thread_id'] = native_id
+        profiles = t3_home(root) / 'userdata' / 'providers' / 'antigravity'
+        pattern = f'*/antigravity-acp/brain/{native_id}/.system_generated/logs/transcript.jsonl'
+        for transcript in profiles.glob(pattern):
+            native_model = None
+            try:
+                with transcript.open(encoding='utf-8-sig', errors='replace') as stream:
+                    for line in stream:
+                        if 'PLANNER_RESPONSE' not in line:
+                            continue
+                        try:
+                            event = json.loads(line)
+                        except ValueError:
+                            continue
+                        if isinstance(event, dict) and event.get('type') == 'PLANNER_RESPONSE':
+                            model = event.get('model')
+                            if isinstance(model, str) and model:
+                                native_model = model
+            except OSError:
+                continue
+            if native_model:
+                observed.update(native_model=native_model, source='antigravity_transcript')
+                break
+    except (OSError, ValueError, TypeError, AttributeError, sqlite3.Error):
+        pass
+    return observed
 
 
 def _pid_alive(pid):
@@ -304,6 +397,26 @@ def live_catalog(root=None):
                 'is_default_model': bool(row.get('isDefault')),
             })
     return {'providers': providers, 'models': models}
+
+
+def resolve_model_options(root, provider, model, effort=None, extra_options=None):
+    """Map a configured effort to T3's option ID, with explicit options taking precedence."""
+    options = dict(extra_options or {})
+    if effort is None and not options:
+        return options
+    catalog = live_catalog(root) or {}
+    entry = next((row for row in catalog.get('models', [])
+                  if row['provider'] == provider and row['id'] == model), None)
+    option_id = entry.get('option_id') if entry is not None else {
+        'antigravity': 'thought_level', 'codex': 'reasoningEffort', 'claude': 'effort',
+    }.get(provider)
+    if effort is not None:
+        if not option_id:
+            raise ValueError(f'{provider}/{model} has no effort option')
+        options.setdefault(option_id, effort)
+    if entry is not None and option_id in options and options[option_id] not in entry.get('efforts', []):
+        raise ValueError(f'{provider}/{model} does not support effort {options[option_id]!r}')
+    return options
 
 
 def _hidden_flags():
@@ -509,10 +622,10 @@ def wait_for_thread(
         run_count = int(thread.get('runCount') or 0)
         updated_at = str(thread.get('updatedAt') or '')
 
-        # 1. Guard against reading a stale completed run right after `thread send` (wait=False).
+        # 1. Guard against reading a stale completed/failed run right after `thread send` (wait=False).
         if not final_check and prev_run_id is not None and elapsed < 60.0:
             same_old_run = (latest_run == prev_run_id) and (prev_run_count is None or run_count <= prev_run_count)
-            if same_old_run and status in ('completed', 'idle') and not active_run and not pending_bg and pending_reqs == 0:
+            if same_old_run and status in ('completed', 'idle', *_TERMINAL_ERROR_STATUSES) and not active_run and not pending_bg and pending_reqs == 0:
                 if run_id is None or latest_run != run_id:
                     settled_sig = None
                     settled_since = None
@@ -1004,6 +1117,13 @@ def launch_in_source_workspace(root, project_id, source, target, title, prompt, 
         raise RuntimeError('unexpected_relay_thread_id')
     runs = (value.get('projection') or {}).get('runs') or []
     return dict(exit_code=0, thread_id=value['threadId'], run_id=runs[-1]['id'] if runs else None, raw={})
+
+
+def interrupt_run(root, thread_id, run_id):
+    command = {'type': 'run.interrupt', 'commandId': 'feiyu:interrupt:' + secrets.token_hex(12),
+               'threadId': thread_id, 'runId': run_id}
+    result = _ws_rpc_call(root, 'orchestration.dispatchCommand', command)
+    return {'ok': True} if result.get('_tag') == 'Success' else {'ok': False, 'error': _extract_rpc_error(result)}
 
 
 def archive_thread(root, thread_id, *, timeout=20, runner=subprocess.run):

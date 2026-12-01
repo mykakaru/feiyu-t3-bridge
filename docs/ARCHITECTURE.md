@@ -49,7 +49,10 @@
 
 1. **第一层（确定性本地前置门禁）**：在启动任何模型前，Python 直接拦截明显自相矛盾的指令（如同时要求“只读不改”与“直接修改提交”、同时要求“仅面板静默”与“发到群里”）、多模型冲突、目标外发群歧义、近期多份候选文件歧义。
 2. **第二层（结构化反猜想拦截）**：要求 T3 代理在执行写操作或对外发送前通过 `FEIYU_JSON` 协议汇报清晰度检查；即便模型误报 `COMPLETED`，只要 `unconfirmed_critical_assumptions` 非空，桥接仍会强制拦截转为 `ASK`。
-3. **群任务追问私聊隔离**：在群内由主人发起的任务一旦触发追问（`clarify:*`）、确认回执或超时提醒，统一改发到主人与大肥鱼的私聊窗口（附带来源群、任务编号与 Agent ID），避免在业务群内刷屏；主人私聊答复后，最终办结结果仍干净发回原群。
+3. **群任务追问私聊隔离与群回复引用续办**：
+   - 在群内由主人发起的任务一旦触发追问（`clarify:*`）、确认回执或超时提醒，统一改发到主人与大肥鱼的私聊窗口（附带来源群、任务编号与 Agent ID），避免在业务群内刷屏；主人私聊答复后，最终办结结果仍干净发回原群。
+   - 群内正式回复末尾自动附带 `任务编号：〔xxxxxxx〕` 与 `Agent ID` 页脚（`chat_feedback.append_group_footer` + `clarifications.GROUP_FOOTER_CASE_TAG`），主人直接引用该群回复即可继续追问或追加原任务。
+   - 支持 **Checkpoint HITL（微断点接管）**：任务或本地 Agent 可通过 `断点确认〔xxxxxxx〕` / `--checkpoint --attach --option` 暂停并附带 `outputs/` 候选图或选项发至主人私聊，主人回复选项字母后自动续办。
 
 ---
 
@@ -93,6 +96,8 @@ python bridge/private_bot_control.py ask --thread-id <T3_THREAD_ID> --text-file 
 | **Layer 3** | `WecomBridge.cs` | 原生 Windows WinForms 系统托盘与状态面板；持续异常 25s 自动退避恢复；接收 `recovery.request` 实现脱离 Windows Job Object 的安全委托拉起 |
 | **Layer 4** | `health_guard.py` | 配合 Windows 计划任务每 3 分钟静默巡检并兜底拉起所有缺失/僵死组件（含托盘自身） |
 | **升级通道** | `t3_self_heal.py` | 任意核心组件连续重启 `>= 2` 次或异常持续 `>= 180s` 时，绕过 `bridge_daemon` 直启 T3 诊断线程（10 分钟全局冷却、30 分钟同签名冷却、每日 12 次熔断） |
+| **线程/认证守护** | `t3_thread_guard.py` | 全项目 401 OAuth 自动重连续跑、线程失败告警与卡死巡检（可配置冷却、每日上限与豁免线程列表 `stall_watch_exempt_threads`） |
+| **状态/额度/观测** | `status_board.py`<br>`quota_board.py`<br>`t3_context_watch.py` | 零模型私聊交互看板：`【看状态】` 联动 `t3_context_watch` 展示在线线程与上下文高水位风险；`【看额度】` 读取 Gemini 网页端与 Codex 缓存配额 |
 
 ### 无损重载守护进程步骤
 

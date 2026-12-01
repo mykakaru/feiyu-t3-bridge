@@ -108,6 +108,34 @@ LOCATION = re.compile(
     r'(?P<remote>[a-z][a-z0-9+.-]+:[\\/]{2}|(?:https?|sftp|ftp|ssh|smb|wss?):[\\/]|'
     r'(?<![:\\/])(?:\\\\|//)(?=[^\s\\/]))', re.I)
 FILE_URI = re.compile(r'file:[^\s<>"\x60\]\)）。，]+', re.I)
+P4_DEPOT_TOKEN = re.compile(r'//([A-Za-z][A-Za-z0-9_-]{1,63})/([^\s\x60"\'<>\]\)）。，；！？\\]+)')
+# Set FEIYU_P4_KNOWN_DEPOTS (comma-separated regex fragments) to whitelist custom Perforce depot roots.
+_EXTRA_P4_DEPOTS = '|'.join(p.strip() for p in os.environ.get('FEIYU_P4_KNOWN_DEPOTS', '').split(',') if p.strip())
+P4_KNOWN_DEPOT = re.compile(
+    r'^(?:depot|example_[a-z0-9_-]+|ue\d*[a-z0-9_-]*' + (f'|{_EXTRA_P4_DEPOTS}' if _EXTRA_P4_DEPOTS else '') + r')$',
+    re.I,
+)
+P4_REV_OR_WILDCARD = re.compile(r'(?:/\.\.\.|#(?:head|have|none|\d+)|@\d+)$', re.I)
+P4_CMD_CONTEXT = re.compile(r'(?i)\bp4(?:\.exe)?\b')
+
+def is_p4_depot_path(text, start):
+    """Allow Perforce depot paths (e.g. //Example_Production/Example_Depot/...) without weakening UNC/URL blocks."""
+    if not text.startswith('//', start):
+        return False
+    m = P4_DEPOT_TOKEN.match(text, start)
+    if not m:
+        return False
+    depot = m.group(1)
+    if depot.lower() == 'localhost':
+        return False
+    token = m.group(0)
+    if contains_credentials(token):
+        return False
+    if P4_KNOWN_DEPOT.match(depot) or P4_REV_OR_WILDCARD.search(token):
+        return True
+    line_start = text.rfind('\n', 0, start) + 1
+    prefix = text[max(line_start, start - 60):start]
+    return bool(P4_CMD_CONTEXT.search(prefix))
 
 def local_file_uri(value):
     # Validate syntax only. Never resolve, open or fetch the referenced location.
@@ -259,7 +287,7 @@ def bound_role(c, root, cid, chat):
         return None
     return role if role in ('owner','member_readonly') else None
 
-def public_text(result, manifest, *, native=False, allow_web_links=False):
+def public_text(result, manifest, *, native=False, allow_web_links=False, max_bytes=20480):
     try:
         answer=json.loads(result)
     except (TypeError, ValueError):
@@ -271,12 +299,12 @@ def public_text(result, manifest, *, native=False, allow_web_links=False):
     if (not isinstance(answer,dict) or (not decision and set(answer)!={'group_reply'})
             or not isinstance(answer.get('group_reply'),str)):
         raise ValueError('group_public_answer_required')
-    return public_body(answer['group_reply'],manifest,allow_web_links=allow_web_links)
+    return public_body(answer['group_reply'],manifest,allow_web_links=allow_web_links,max_bytes=max_bytes)
 
-def public_body(text,manifest,*,allow_web_links=False):
+def public_body(text,manifest,*,allow_web_links=False,max_bytes=20480):
     if not isinstance(text,str):raise ValueError('group_public_answer_required')
     text=text.strip()
-    if not text or len(text.encode('utf-8'))>20480 or contains_credentials(text):
+    if not text or (max_bytes is not None and len(text.encode('utf-8'))>max_bytes) or contains_credentials(text):
         raise ValueError('group_public_answer_contains_protected_data_or_invalid_size')
     # Existing internal document URLs can be referenced only if already shared in this audience.
     links=set()
@@ -302,6 +330,8 @@ def public_body(text,manifest,*,allow_web_links=False):
             web_starts.add(link.start())
     for marker in LOCATION.finditer(text):
         if marker.lastgroup == 'remote' and marker.start() not in web_starts:
+            if is_p4_depot_path(text, marker.start()):
+                continue
             raise ValueError('group_public_link_not_verified')
         if marker.lastgroup == 'file' and not local_file_uri(FILE_URI.match(text, marker.start())[0]):
             raise ValueError('group_public_link_not_verified')
@@ -315,7 +345,14 @@ def queue_answer(c, root, cid, chat, result, *, native=False):
     if not role or (native and role!='owner'):
         raise ValueError('group_sender_or_audience_changed')
     frozen=c.execute('SELECT frozen FROM cases WHERE id=?',(cid,)).fetchone()[0]
-    text=public_text(result,json.loads(frozen)['manifest'],native=native,allow_web_links=(native and role=='owner'))
+    manifest=json.loads(frozen)['manifest']
+    case_row=c.execute('SELECT mode FROM cases WHERE id=?',(cid,)).fetchone()
+    t3_owner=bool(native and role=='owner' and case_row and case_row['mode']=='t3')
+    text=public_text(result,manifest,native=native,allow_web_links=(native and role=='owner'),max_bytes=None if t3_owner else 20480)
+    if t3_owner:
+        import chat_feedback
+        text=chat_feedback.append_group_footer(c,root,cid,text)
+        text=public_body(text,manifest,allow_web_links=True)
     if tracked(c,cid):return
     c.execute("""UPDATE chat_receipts SET body=?,state='ready',due=0
                  WHERE case_id=? AND phase=? AND state='waiting'""",(text,cid,PHASE))
@@ -358,11 +395,13 @@ def approved_body(c, root, row):
         if lane['target']=='dot' and lane['detail']!='signed_subscription':continue
         try:
             if row['mode']=='t3' and lane['target']=='local' and role=='owner':
+                import chat_feedback
                 try:
-                    body=public_text(lane['result'],manifest,native=True,allow_web_links=True)
+                    body=public_text(lane['result'],manifest,native=True,allow_web_links=True,max_bytes=None)
                 except ValueError:
-                    body=public_body(lane['result'],manifest,allow_web_links=True)
-                if body==row['body']:return True
+                    body=public_body(lane['result'],manifest,allow_web_links=True,max_bytes=None)
+                if row['body'] in (body, chat_feedback.append_group_footer(c,root,row['id'],body)):
+                    return True
             body=public_text(lane['result'],manifest,native=lane['target']=='local')
             if body==row['body']:return True
             if (needs_review(manifest) and decision_of(json.loads(lane['result']))=='needs_owner_approval'
