@@ -351,11 +351,16 @@ def ingest_new(c,root,row,item,epoch):
         return
     if item['chattype']=='group' and group_replies.owner_mention(root,item) and item.get('quotes'):
         conclusion_notes.resolve_matching_open_followup_in_chat(c, item['chatid'], item['quotes'], now=epoch)
+    text=item['direct']
+    m_force_new=agent_relay.FORCE_NEW_TASK_RE.match(text)
+    owner_private=(row['chattype']=='single' and row['chatid']==row['sender'] and resolve(root,row['sender'])['is_owner'])
+    if enabled(root) and m_force_new and not m_force_new.group(1).strip() and not item['attachments'] and (owner_private or group_replies.owner_mention(root,item)):
+        cid=make_case(c,item,'control',category='control',bot_channel=bot_channel)
+        agent_relay._queue_control_receipt(c,cid,'请在「【新任务】」或「新开：」后填写具体指令内容。',epoch)
+        return
     refs=quote_links(c,item)
     mode=mode_for(root,row)
-    text=item['direct']
     count=expected(text)
-    owner_private=(row['chattype']=='single' and row['chatid']==row['sender'] and resolve(root,row['sender'])['is_owner'])
     if owner_private:
         if re.search(r'(?:生成|新建|制作|导出|创建)(?:.{0,8})(?:文件|文档|附件)',text) and not re.search(r'我.{0,6}(?:会发|发了|已发|会传|上传给你)|(?:用|根据|读取|处理)(?:.{0,6})(?:附件|文件)',text):
             count=0
@@ -375,6 +380,11 @@ def ingest_new(c,root,row,item,epoch):
             if refs else
             f'引用历史收据〔{quote_receipt_tag}〕上下文，已作为新任务办理。'
         )
+    elif m_force_new:
+        q_tids=agent_relay.extract_quoted_thread_ids(item.get('quotes'))
+        if q_tids:
+            tid_label='、'.join(q_tids[:2])
+            case_note=f'引用会话（{tid_label}）上下文，已按新任务办理。'
     cid=make_case(c,item,mode,count,note=case_note,related=refs)
     from chat_feedback import enroll
     enroll(c,root,cid,item,epoch)
@@ -506,7 +516,6 @@ def package(c,root,case):
                 override=owner_override(root,{'direct':batch_row['goal']})
         except (UnavailableChoice, ConflictingChoice) as exc:
             model_error=exc
-    prefs=choose(root,anchor,owner,override) or {}
     final=not extra and case['mode']!='both' and anchor['chattype']=='single' and owner and bool(re.search(r'(?:结果|报告|结论).{0,8}(?:发回|回报|回复|发到).{0,8}(?:企微|原私聊)|(?:在|回到)企微.{0,6}(?:回复|回报|反馈|发给我)',anchor['direct']))
     from chat_feedback import managed
     chat_delivery=managed(c,case['id'])
@@ -548,6 +557,12 @@ def package(c,root,case):
                          '按本条要求核对版本，唯一匹配时将原件复制到本事项 outputs 交付；多份无法区分时再问。')
     import message_batches
     prompt=message_batches.decorate(c,case,manifest,prompt)
+    if owner:
+        import agent_relay
+        goal_text=(manifest.get('batch') or {}).get('confirmed_request') or anchor.get('direct','')
+        ref_agents=agent_relay.resolve_agent_references(c,root,goal_text,chatid=case['chat'])
+        if ref_agents:
+            manifest['referenced_agents']=ref_agents
     # Resolve cross-group target: fast-path deterministic match, or hand live group clues to T3 model.
     if case['mode']=='t3' and owner and manifest.get('return_route') in ('cross_group_draft','cross_group_direct'):
         import group_relay
@@ -562,6 +577,8 @@ def package(c,root,case):
                 manifest['group_target_resolution']=resolved['pending_model_selection']
             else:
                 manifest['target_group']=resolved
+    is_group_qa=bool(case['mode']=='t3' and owner and not adoption and not extra and ambiguity_gate.is_group_qa_manifest(manifest))
+    prefs=choose(root,anchor,owner,override,group_qa=is_group_qa) or {}
     # Deterministic Layer-1 pre-gate BEFORE creating any T3 thread!
     if case['mode']=='t3' and owner:
         check=ambiguity_gate.deterministic_check(
@@ -579,6 +596,7 @@ def package(c,root,case):
             'model':extra.get('model',prefs.get('model')),
             'reasoning_effort':extra.get('effort',prefs.get('effort',prefs.get('reasoning_effort'))),
             'explicit_model':override,
+            'group_qa':is_group_qa,
             'read_only':readonly,
             'report_mode':extra.get('report_mode','final' if final else 'panel'),'final_report_authorized':bool(final)}
 

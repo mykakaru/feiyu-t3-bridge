@@ -22,6 +22,30 @@ import t3_client
 
 THREAD_ID_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9:._-]{3,127}$')
 SESSION_CODE_RE = re.compile(r'(?<![A-Za-z0-9_-])(A-[0-9a-f]{4,8})(?![A-Za-z0-9_-])', re.I)
+STRONG_THREAD_ID_RE = re.compile(
+    r'(?<![A-Za-z0-9:._/-])('
+    r'mcp:[0-9a-f-]{8,64}'
+    r'|(?:thread|import):[A-Za-z0-9:._-]{8,127}'
+    r'|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
+    r')(?![A-Za-z0-9:._/-])',
+    re.I,
+)
+BRACKETED_SEGMENT_RE = re.compile(r'[（(]([^()（）\r\n]{4,240})[）)]')
+EXPLICIT_ID_TOKEN_RE = re.compile(
+    r'(?:agent\s*id|agent_id|thread\s*id|会话\s*id)\s*[：:=＝]\s*([A-Za-z0-9][A-Za-z0-9:._-]{3,127})',
+    re.I,
+)
+ASSIGNED_TARGET_RE = re.compile(
+    r'(?:(?:agent\s*id|agent_id|thread\s*id)\s*[：:=＝]\s*|会话\s*id\s*[：:=＝]\s*)([A-Za-z0-9][A-Za-z0-9:._-]{3,127})',
+    re.I,
+)
+LOOKUP_HISTORY_RE = re.compile(
+    r'(?:查一下|查看|翻看|读取|回顾).{0,96}(?:之前|以前|历史|聊了什么|说了什么|记录|上下文|内容|结果)'
+)
+EXEC_ASSIGN_HINT_RE = re.compile(
+    r'(?:agent\s*id|agent_id|thread\s*id|执行|接手|继续|处理|回复|转交|传话|交给|发给|推给|给\s*[A-Za-z0-9]|在\s*[A-Za-z0-9]|让\s*[A-Za-z0-9]|做\b)',
+    re.I,
+)
 
 AGENT_FOOTER_SESSION_RE = re.compile(r'来自\s*Agent〔(A-[0-9a-f]{4,8})〕', re.I)
 AGENT_FOOTER_TITLE_RE = re.compile(
@@ -52,7 +76,13 @@ RESERVED_BRIDGE_CMD_RE = re.compile(
     r'追加(?:任务)?|取消(?:任务)?|确认追加|确认取消|模型|回报|'
     r'发布说明|补充说明|更新说明|删除说明|说明|进度|'
     r'直回|直发群|发群|改发|修改并发送|不发|忽略|跳过|无需处理|不用管|作废|'
+    r'新任务|新指令|新开|'
     r'答复\s+Q-[0-9a-f]{4,8}|回复\s+Q-[0-9a-f]{4,8}|确认回复)',
+    re.I,
+)
+FORCE_NEW_TASK_RE = re.compile(
+    r'^(?:[@＠]大肥鱼[\s\u2005\u200b]*)?'
+    r'(?:【(?:新任务|新指令|新开)】|(?:新开|新任务|新指令)\s*[：:])[\s：:]*([\s\S]*)$',
     re.I,
 )
 
@@ -66,7 +96,7 @@ LEADING_SESSION_CODE_RE = re.compile(
     re.I,
 )
 LEADING_THREAD_ID_RE = re.compile(
-    r'^(?:(?:回复|答复|转交|传话|发给)\s*)?threadId[\s：:]+([A-Za-z0-9][A-Za-z0-9:._-]{3,127})(?:[\s：:,，]+([\s\S]*))?$',
+    r'^(?:(?:回复|答复|转交|传话|发给)\s*)?(?:thread\s*id|agent\s*id|agent_id)[\s：:=＝]+([A-Za-z0-9][A-Za-z0-9:._-]{3,127})(?:[\s：:,，]+([\s\S]*))?$',
     re.I,
 )
 
@@ -357,6 +387,22 @@ def register_ask(
         }
 
 
+def extract_quoted_thread_ids(quotes):
+    """Extract distinct valid T3 thread IDs from quoted non-Feiyu-card messages."""
+    tids = []
+    for quote in (quotes or ()):
+        if not isinstance(quote, str):
+            continue
+        q = quote.strip()
+        if not q or FEIYU_CARD_QUOTE_RE.match(q):
+            continue
+        for m in AGENT_FOOTER_THREAD_RE.finditer(q):
+            tid = m.group(1).strip()
+            if valid_thread_id(tid) and tid not in tids:
+                tids.append(tid)
+    return tids
+
+
 def is_agent_ask_quote(quote):
     """Return True if a quoted message carries an Agent-ask identity footer (never Feiyu receipts)."""
     if not isinstance(quote, str):
@@ -367,17 +413,194 @@ def is_agent_ask_quote(quote):
     return bool(_is_checkpoint(q) or AGENT_FOOTER_SESSION_RE.search(q) or AGENT_FOOTER_THREAD_RE.search(q))
 
 
+def _extract_ids_from_fragment(fragment):
+    """Return ordered unique Agent session codes / thread IDs found inside a fragment."""
+    hits = []
+    seen = set()
+
+    def _add(val, *, upper=False):
+        norm = val.strip().upper() if upper else val.strip()
+        key = norm.lower()
+        if norm and key not in seen:
+            seen.add(key)
+            hits.append(norm)
+
+    for m in EXPLICIT_ID_TOKEN_RE.finditer(fragment):
+        val = m.group(1).strip()
+        if valid_thread_id(val):
+            _add(val, upper=bool(SESSION_CODE_RE.fullmatch(val)))
+    for m in SESSION_CODE_RE.finditer(fragment):
+        _add(m.group(1), upper=True)
+    for m in STRONG_THREAD_ID_RE.finditer(fragment):
+        val = m.group(1).strip()
+        if valid_thread_id(val):
+            _add(val)
+    return hits
+
+
+def parse_bracketed_agent_refs(text):
+    """Extract Agent IDs inside (...) / （...） as read/reference-only and return (refs, stripped_text)."""
+    s = str(text or '')
+    if not s:
+        return [], ''
+    refs = []
+    seen = set()
+
+    def _replace(match):
+        inner = match.group(1)
+        hits = _extract_ids_from_fragment(inner)
+        if not hits:
+            return match.group(0)
+        for val in hits:
+            key = val.lower()
+            if key not in seen:
+                seen.add(key)
+                refs.append(val)
+        cleaned = EXPLICIT_ID_TOKEN_RE.sub(' ', inner)
+        cleaned = SESSION_CODE_RE.sub(' ', cleaned)
+        cleaned = STRONG_THREAD_ID_RE.sub(' ', cleaned)
+        cleaned = re.sub(r'\s+', ' ', cleaned).strip()
+        # If only punctuation/delimiters or trivial connector words remain inside parens, drop parens cleanly.
+        if not cleaned or re.fullmatch(r'[\s,，、;；:：/|\-~·•]+', cleaned):
+            return ' '
+        open_ch = match.group(0)[0]
+        close_ch = match.group(0)[-1]
+        return f'{open_ch}{cleaned}{close_ch}'
+
+    stripped = BRACKETED_SEGMENT_RE.sub(_replace, s)
+    stripped = re.sub(r'[ \t]{2,}', ' ', stripped).strip()
+    return refs, stripped
+
+
+def extract_bracketed_agent_refs(text):
+    """Return ordered unique Agent session codes / thread IDs enclosed in (...) or （...）."""
+    refs, _ = parse_bracketed_agent_refs(text)
+    return refs
+
+
+def strip_bracketed_agent_refs(text):
+    """Return text with Agent IDs inside (...) / （...） stripped for target routing."""
+    _, stripped = parse_bracketed_agent_refs(text)
+    return stripped
+
+
+def _lookup_projection_thread(root, thread_id):
+    """Best-effort read-only lookup of a T3 thread's existence and title from local projection DB."""
+    if not root or not thread_id:
+        return None
+    conn = None
+    try:
+        conn = t3_client._projection(root)
+        row = conn.execute(
+            'SELECT thread_id, title, archived_at FROM orchestration_v2_projection_threads WHERE thread_id=? LIMIT 1',
+            (str(thread_id).strip(),),
+        ).fetchone()
+        return dict(row) if row else None
+    except Exception:
+        return None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _is_known_thread_id(c, root, thread_id, chatid=''):
+    tid = str(thread_id or '').strip()
+    if not tid:
+        return False
+    if c is not None and _lookup_ask_by_thread(c, tid, chatid):
+        return True
+    if root:
+        lt_path = Path(root) / 'local-tasks.sqlite3'
+        if lt_path.is_file():
+            try:
+                import contextlib
+                import sqlite3
+                with contextlib.closing(sqlite3.connect(lt_path, timeout=2)) as tc:
+                    hit = tc.execute(
+                        'SELECT 1 FROM t3_jobs WHERE t3_thread_id=? OR t3_triage_thread_id=? LIMIT 1',
+                        (tid, tid),
+                    ).fetchone()
+                    if hit:
+                        return True
+            except Exception:
+                pass
+        if _lookup_projection_thread(root, tid):
+            return True
+    return False
+
+
+def resolve_agent_references(c, root, text, chatid=''):
+    """Resolve bracketed Agent IDs into thread metadata for downstream read/notify guidance."""
+    refs = extract_bracketed_agent_refs(text)
+    resolved = []
+    for ref in refs:
+        entry = {'ref': ref, 'thread_id': '', 'session_code': '', 'title': ''}
+        if SESSION_CODE_RE.fullmatch(ref):
+            code = ref.upper()
+            entry['session_code'] = code
+            row = _lookup_ask_by_session(c, code, chatid) if c is not None else None
+            if row:
+                entry['thread_id'] = row['thread_id']
+                entry['title'] = row['title'] or ''
+        else:
+            entry['thread_id'] = ref
+            row = _lookup_ask_by_thread(c, ref, chatid) if c is not None else None
+            if row:
+                entry['session_code'] = (row['session_code'] or '').upper()
+                entry['title'] = row['title'] or ''
+        if entry['thread_id'] and not entry['title'] and root:
+            proj = _lookup_projection_thread(root, entry['thread_id'])
+            if proj:
+                entry['title'] = clean_title(proj.get('title') or '')
+        resolved.append(entry)
+    return resolved
+
+
+def format_reference_guidance(references):
+    """Render concise guidance for bracket-referenced Agent IDs (never auto-routed)."""
+    if not references:
+        return ''
+    lines = ['【括号内引用的参考 Agent 会话（非当前执行目标）】']
+    for item in references:
+        ref = item.get('ref') or ''
+        tid = item.get('thread_id') or ''
+        code = item.get('session_code') or ''
+        title = item.get('title') or ''
+        parts = []
+        if tid and tid != ref:
+            parts.append(f'threadId: `{tid}`')
+        elif tid:
+            parts.append(f'threadId: `{tid}`')
+        if code and code != ref:
+            parts.append(f'会话码: {code}')
+        if title:
+            parts.append(f'标题: {title}')
+        meta = '，'.join(parts) if parts else '（本地未查到历史映射，请按编号或上下文核对）'
+        lines.append(f'- （{ref}）-> {meta}')
+    lines.append(
+        '规则：圆括号 `(...)` / `（...）` 内的 Agent ID 仅作引用，不代表你处于该线程；'
+        '如需翻看前文/找条件，请调用 `t3_thread_read(threadId="...")`（只读）；'
+        '仅当主人正文明确指示向其推送/告知/通知时，再按指令调用 `t3_thread_send`。'
+    )
+    return '\n'.join(lines)
+
+
 def has_explicit_agent_target(text):
-    """Return True if owner direct text explicitly addresses an Agent relay target."""
+    """Return True if owner direct text explicitly addresses an Agent relay target (outside brackets)."""
     if not isinstance(text, str):
         return False
-    s = text.strip()
-    if not s or RESERVED_BRIDGE_CMD_RE.match(s):
+    s = strip_bracketed_agent_refs(text).strip()
+    if not s or RESERVED_BRIDGE_CMD_RE.match(s) or FORCE_NEW_TASK_RE.match(s):
         return False
     m_cmd = EXPLICIT_AGENT_CMD_RE.fullmatch(s)
     if m_cmd and (m_cmd.group(1) or m_cmd.group(2) or m_cmd.group(3) or m_cmd.group(4)):
         return True
     if LEADING_SESSION_CODE_RE.fullmatch(s) or LEADING_THREAD_ID_RE.fullmatch(s):
+        return True
+    if len(list(ASSIGNED_TARGET_RE.finditer(s))) == 1:
         return True
     return False
 
@@ -526,11 +749,95 @@ def _owner_private_ok(root, item):
     )
 
 
+def _match_multi_thread_quote(c, identity, chatid, text):
+    """Resolve a quoted receipt carrying 2+ distinct thread IDs via slot, session code, or threadId."""
+    slot_to_tid = {}
+    all_tids = []
+    for line in identity.splitlines():
+        line_tids = [
+            m.group(1).strip()
+            for m in AGENT_FOOTER_THREAD_RE.finditer(line)
+            if valid_thread_id(m.group(1).strip())
+        ]
+        for tid in line_tids:
+            if tid not in all_tids:
+                all_tids.append(tid)
+        m_slot = re.match(r'^\s*\[([A-Z])\]', line)
+        if m_slot and len(line_tids) == 1:
+            slot_to_tid[m_slot.group(1).upper()] = line_tids[0]
+    if len(all_tids) <= 1:
+        return None
+
+    s = text.strip()
+    selected_tid = ''
+    reply_body = ''
+
+    m_cmd = EXPLICIT_AGENT_CMD_RE.fullmatch(s)
+    if m_cmd:
+        code_arg = m_cmd.group(1) or m_cmd.group(3)
+        tid_arg = m_cmd.group(2) or m_cmd.group(4)
+        body = (m_cmd.group(5) or '').strip()
+        if tid_arg and tid_arg.strip() in all_tids:
+            selected_tid, reply_body = tid_arg.strip(), body
+        elif code_arg:
+            code_u = code_arg.upper()
+            ask_row = _lookup_ask_by_session(c, code_u, chatid)
+            if ask_row and ask_row['thread_id'] in all_tids:
+                selected_tid, reply_body = ask_row['thread_id'], body
+            else:
+                hits = [t for t in all_tids if derive_session_code(t) == code_u]
+                if len(hits) == 1:
+                    selected_tid, reply_body = hits[0], body
+
+    if not selected_tid and slot_to_tid:
+        m_slot = re.match(r'^(?:给\s*)?\[?([A-Z])\]?(?:\s*发\s*[:：]\s*|\s*[:：]\s*|\s+|$)([\s\S]*)$', s, re.I)
+        if m_slot and m_slot.group(1).upper() in slot_to_tid:
+            selected_tid = slot_to_tid[m_slot.group(1).upper()]
+            reply_body = (m_slot.group(2) or '').strip()
+
+    if not selected_tid:
+        m_lead_code = LEADING_SESSION_CODE_RE.fullmatch(s)
+        if m_lead_code:
+            code_u = m_lead_code.group(1).upper()
+            ask_row = _lookup_ask_by_session(c, code_u, chatid)
+            if ask_row and ask_row['thread_id'] in all_tids:
+                selected_tid, reply_body = ask_row['thread_id'], (m_lead_code.group(2) or '').strip()
+            else:
+                hits = [t for t in all_tids if derive_session_code(t) == code_u]
+                if len(hits) == 1:
+                    selected_tid, reply_body = hits[0], (m_lead_code.group(2) or '').strip()
+
+    if not selected_tid:
+        m_lead_tid = LEADING_THREAD_ID_RE.fullmatch(s)
+        if m_lead_tid and m_lead_tid.group(1).strip() in all_tids:
+            selected_tid, reply_body = m_lead_tid.group(1).strip(), (m_lead_tid.group(2) or '').strip()
+
+    if not selected_tid:
+        return {'error': 'ambiguous_quoted_threads', 'slots': sorted(slot_to_tid)}
+
+    ask_row = _lookup_ask_by_thread(c, selected_tid, chatid)
+    code = ask_row['session_code'].upper() if ask_row else derive_session_code(selected_tid)
+    if not reply_body:
+        return {'error': 'empty_reply', 'session_code': code}
+    return {
+        'thread_id': selected_tid,
+        'session_code': code,
+        'title': ask_row['title'] if ask_row else '',
+        'ask_id': ask_row['id'] if ask_row else None,
+        'match_kind': 'quote_footer',
+        'reply_text': reply_body,
+        'quoted_summary': _summarize_quote(identity),
+    }
+
+
 def _match_agent_quote(c, q, chatid, channel, text):
     if FEIYU_CARD_QUOTE_RE.match(q):
         return None
     footer = AGENT_FOOTER_LINE_RE.search(q)
     identity = footer.group(0) if footer else q
+    multi = _match_multi_thread_quote(c, identity, chatid, text)
+    if multi is not None:
+        return multi
     m_tid = AGENT_FOOTER_THREAD_RE.search(identity)
     m_code = AGENT_FOOTER_SESSION_RE.search(identity)
     m_title = AGENT_FOOTER_TITLE_RE.search(identity)
@@ -584,6 +891,41 @@ def _match_agent_quote(c, q, chatid, channel, text):
     return None
 
 
+def _build_session_match(c, code, chatid, reply_body, match_kind, *, require_known=True):
+    code_u = str(code).strip().upper()
+    ask_row = _lookup_ask_by_session(c, code_u, chatid)
+    if not ask_row:
+        return {'error': 'unknown_session', 'session_code': code_u} if require_known else None
+    if not reply_body:
+        return {'error': 'empty_reply', 'session_code': code_u}
+    return {
+        'thread_id': ask_row['thread_id'],
+        'session_code': code_u,
+        'title': ask_row['title'] or '',
+        'ask_id': ask_row['id'],
+        'match_kind': match_kind,
+        'reply_text': reply_body,
+        'quoted_summary': _summarize_quote(ask_row['body'], max_chars=360),
+    }
+
+
+def _build_thread_match(c, tid, chatid, reply_body, match_kind):
+    tid_s = str(tid).strip()
+    ask_row = _lookup_ask_by_thread(c, tid_s, chatid)
+    code = ask_row['session_code'].upper() if ask_row else derive_session_code(tid_s)
+    if not reply_body:
+        return {'error': 'empty_reply', 'session_code': code}
+    return {
+        'thread_id': tid_s,
+        'session_code': code,
+        'title': ask_row['title'] if ask_row else '',
+        'ask_id': ask_row['id'] if ask_row else None,
+        'match_kind': match_kind,
+        'reply_text': reply_body,
+        'quoted_summary': _summarize_quote(ask_row['body'], max_chars=360) if ask_row else '',
+    }
+
+
 def match_reply(c, root, item):
     """Resolve an owner private reply to an Agent-ask target, or return None.
 
@@ -597,7 +939,7 @@ def match_reply(c, root, item):
     if item.get('msgtype') not in ('text', 'voice', 'mixed'):
         return None
     text = (item.get('direct') or '').strip()
-    if not text or RESERVED_BRIDGE_CMD_RE.match(text):
+    if not text or RESERVED_BRIDGE_CMD_RE.match(text) or FORCE_NEW_TASK_RE.match(text):
         return None
 
     install(c)
@@ -622,103 +964,104 @@ def match_reply(c, root, item):
             return {'error': 'conflicting_quotes'}
         return registered[0] if registered else matches[0]
 
+    # Strip bracketed Agent IDs ((id) / （id）) so referenced Agents are never treated as the target executor.
+    bracket_refs, target_text = parse_bracketed_agent_refs(text)
+    if not target_text:
+        return None
+
     # If quoting a Feiyu card (e.g. 办理结果〔...〕), never hijack unless owner explicitly used 【回复/转交/传话 A-xxxx】.
     quoting_feiyu_card = any(FEIYU_CARD_QUOTE_RE.match(q) for q in quotes)
 
     # 2. Explicit bracketed command: 【回复/转交/传话 A-XXXX】内容 or 【转交 mcp:...】内容
-    m_cmd = EXPLICIT_AGENT_CMD_RE.fullmatch(text)
+    m_cmd = EXPLICIT_AGENT_CMD_RE.fullmatch(target_text)
     if m_cmd:
         code_arg = m_cmd.group(1) or m_cmd.group(3)
         tid_arg = m_cmd.group(2) or m_cmd.group(4)
-        body = (m_cmd.group(5) or '').strip()
+        m_orig_cmd = EXPLICIT_AGENT_CMD_RE.fullmatch(text)
+        body = ((m_orig_cmd.group(5) if m_orig_cmd else m_cmd.group(5)) or '').strip()
         if code_arg:
-            code = code_arg.upper()
-            ask_row = _lookup_ask_by_session(c, code, chatid)
-            if not ask_row:
-                return {'error': 'unknown_session', 'session_code': code}
-            if not body:
-                return {'error': 'empty_reply', 'session_code': code}
-            return {
-                'thread_id': ask_row['thread_id'],
-                'session_code': code,
-                'title': ask_row['title'] or '',
-                'ask_id': ask_row['id'],
-                'match_kind': 'explicit_cmd_session',
-                'reply_text': body,
-                'quoted_summary': _summarize_quote(ask_row['body'], max_chars=360),
-            }
+            return _build_session_match(c, code_arg, chatid, body, 'explicit_cmd_session', require_known=True)
         if tid_arg and valid_thread_id(tid_arg):
-            tid = tid_arg.strip()
-            ask_row = _lookup_ask_by_thread(c, tid, chatid)
-            code = ask_row['session_code'].upper() if ask_row else derive_session_code(tid)
-            if not body:
-                return {'error': 'empty_reply', 'session_code': code}
-            return {
-                'thread_id': tid,
-                'session_code': code,
-                'title': ask_row['title'] if ask_row else '',
-                'ask_id': ask_row['id'] if ask_row else None,
-                'match_kind': 'explicit_cmd_thread',
-                'reply_text': body,
-                'quoted_summary': _summarize_quote(ask_row['body'], max_chars=360) if ask_row else '',
-            }
+            return _build_thread_match(c, tid_arg, chatid, body, 'explicit_cmd_thread')
 
     if quoting_feiyu_card:
         return None
 
+    # 2.5 Explicit inline assignment: e.g. "... 最后要在D做 agentid=xxx" or "threadId=mcp:..."
+    assigned_vals = []
+    seen_assigned = set()
+    for m in ASSIGNED_TARGET_RE.finditer(target_text):
+        val = m.group(1).strip()
+        if val.lower() not in seen_assigned:
+            seen_assigned.add(val.lower())
+            assigned_vals.append(val)
+    if len(assigned_vals) == 1:
+        val = assigned_vals[0]
+        remaining = ASSIGNED_TARGET_RE.sub('', target_text).strip(' ,，。;；:：')
+        reply_body = text if (remaining or bracket_refs) else ''
+        if SESSION_CODE_RE.fullmatch(val):
+            return _build_session_match(c, val, chatid, reply_body, 'explicit_assign_session', require_known=True)
+        if valid_thread_id(val) and (STRONG_THREAD_ID_RE.fullmatch(val) or _is_known_thread_id(c, root, val, chatid)):
+            return _build_thread_match(c, val, chatid, reply_body, 'explicit_assign_thread')
+
     # 3. Leading session code: "A-EBB0 同意按A做" / "回复 A-EBB0：同意"
-    m_lead_code = LEADING_SESSION_CODE_RE.fullmatch(text)
+    m_lead_code = LEADING_SESSION_CODE_RE.fullmatch(target_text)
     if m_lead_code:
         code = m_lead_code.group(1).upper()
-        body = (m_lead_code.group(2) or '').strip()
-        ask_row = _lookup_ask_by_session(c, code, chatid)
-        if ask_row:
-            if not body:
-                return {'error': 'empty_reply', 'session_code': code}
-            return {
-                'thread_id': ask_row['thread_id'],
-                'session_code': code,
-                'title': ask_row['title'] or '',
-                'ask_id': ask_row['id'],
-                'match_kind': 'leading_session_code',
-                'reply_text': body,
-                'quoted_summary': _summarize_quote(ask_row['body'], max_chars=360),
-            }
+        m_orig_lead = LEADING_SESSION_CODE_RE.fullmatch(text)
+        if m_orig_lead and m_orig_lead.group(1).upper() == code:
+            body = (m_orig_lead.group(2) or '').strip()
+        else:
+            body = text if ((m_lead_code.group(2) or '').strip() or bracket_refs) else ''
+        hit = _build_session_match(c, code, chatid, body, 'leading_session_code', require_known=False)
+        if hit is not None:
+            return hit
 
-    # 4. Leading threadId: "threadId: mcp:xxxx 同意按A做"
-    m_lead_tid = LEADING_THREAD_ID_RE.fullmatch(text)
+    # 4. Leading threadId / agentid: "threadId: mcp:xxxx 同意按A做"
+    m_lead_tid = LEADING_THREAD_ID_RE.fullmatch(target_text)
     if m_lead_tid:
         tid = m_lead_tid.group(1).strip()
-        body = (m_lead_tid.group(2) or '').strip()
         if valid_thread_id(tid):
-            ask_row = _lookup_ask_by_thread(c, tid, chatid)
-            code = ask_row['session_code'].upper() if ask_row else derive_session_code(tid)
-            if not body:
-                return {'error': 'empty_reply', 'session_code': code}
-            return {
-                'thread_id': tid,
-                'session_code': code,
-                'title': ask_row['title'] if ask_row else '',
-                'ask_id': ask_row['id'] if ask_row else None,
-                'match_kind': 'leading_thread_id',
-                'reply_text': body,
-                'quoted_summary': _summarize_quote(ask_row['body'], max_chars=360) if ask_row else '',
-            }
+            m_orig_tid = LEADING_THREAD_ID_RE.fullmatch(text)
+            if m_orig_tid and m_orig_tid.group(1).strip() == tid:
+                body = (m_orig_tid.group(2) or '').strip()
+            else:
+                body = text if ((m_lead_tid.group(2) or '').strip() or bracket_refs) else ''
+            return _build_thread_match(c, tid, chatid, body, 'leading_thread_id')
 
-    # 5. Inline registered session code (e.g. "关于 A-EBB0 的问题，选A") — strictly requires DB hit!
-    codes = list(dict.fromkeys(m.upper() for m in SESSION_CODE_RE.findall(text)))
-    if len(codes) == 1:
-        ask_row = _lookup_ask_by_session(c, codes[0], chatid)
+    # 5. Unbracketed inline target ID (unique A-XXXX in DB, or unique non-lookup thread ID)
+    candidates = {}
+    for m in SESSION_CODE_RE.finditer(target_text):
+        code = m.group(1).upper()
+        ask_row = _lookup_ask_by_session(c, code, chatid)
         if ask_row:
+            candidates[ask_row['thread_id']] = ('session', code, ask_row)
+
+    skip_bare_tid = bool(LOOKUP_HISTORY_RE.search(target_text) and not EXEC_ASSIGN_HINT_RE.search(target_text))
+    if not skip_bare_tid:
+        has_exec_hint = bool(bracket_refs or EXEC_ASSIGN_HINT_RE.search(target_text))
+        for m in STRONG_THREAD_ID_RE.finditer(target_text):
+            tid = m.group(1).strip()
+            if not valid_thread_id(tid):
+                continue
+            prefixed = tid.lower().startswith(('mcp:', 'thread:', 'import:'))
+            if prefixed or _is_known_thread_id(c, root, tid, chatid) or has_exec_hint:
+                if tid not in candidates:
+                    candidates[tid] = ('thread', tid, _lookup_ask_by_thread(c, tid, chatid))
+
+    if len(candidates) == 1:
+        tid, (kind, ident, ask_row) = next(iter(candidates.items()))
+        if kind == 'session':
             return {
                 'thread_id': ask_row['thread_id'],
-                'session_code': codes[0],
+                'session_code': ident,
                 'title': ask_row['title'] or '',
                 'ask_id': ask_row['id'],
                 'match_kind': 'inline_registered_session',
                 'reply_text': text,
                 'quoted_summary': _summarize_quote(ask_row['body'], max_chars=360),
             }
+        return _build_thread_match(c, tid, chatid, text, 'inline_thread_id')
 
     return None
 
@@ -750,6 +1093,12 @@ def intake_reply(c, root, item, epoch):
             msg = '在当前私聊未找到这张断点卡，请引用原问题卡回复。'
         elif matched['error'] == 'empty_reply':
             msg = f'请在编号后填写要转交原 Agent〔{code}〕的回复内容。'
+        elif matched['error'] == 'ambiguous_quoted_threads':
+            slots_hint = '、'.join(matched.get('slots') or ())
+            if slots_hint:
+                msg = f'引用的消息包含多个 Agent 会话（{slots_hint}），请在回复开头指定目标槽位或会话码（例如「{matched["slots"][0]} 继续…」）。'
+            else:
+                msg = '引用的消息包含多个 Agent 会话，请在回复开头指定目标会话码或会话ID。'
         else:
             msg = f'未找到 Agent 会话码 {code}，请核对编号或直接引用原 Agent 消息回复。'
         cid = make_case(c, item, 'control', category='control', note=msg, bot_channel=bot_channel)
@@ -788,7 +1137,7 @@ def intake_reply(c, root, item, epoch):
     return True
 
 
-def format_forwarded_message(row, source_item=None):
+def format_forwarded_message(row, source_item=None, *, references=None):
     code = row['session_code'] or derive_session_code(row['thread_id'])
     received_at = (source_item or {}).get('received_at') or ''
     bot_channel = (source_item or {}).get('bot_channel') or 'private_bot'
@@ -798,13 +1147,18 @@ def format_forwarded_message(row, source_item=None):
     if received_at:
         header_parts.append(f'时间：{received_at}')
     header_parts.append(f'渠道：{ch_label}')
+    reply_body = (row['reply_text'] or '').strip()
+    refs = resolve_agent_references(None, None, reply_body) if references is None else references
     lines = [
         f'[来自主人企微私聊回复 · 经{ch_short}自动转交]',
         '（' + ' · '.join(header_parts) + '）',
         '',
         '【主人回复原文】',
-        (row['reply_text'] or '').strip(),
+        reply_body,
     ]
+    ref_guide = format_reference_guidance(refs)
+    if ref_guide:
+        lines.extend(['', ref_guide])
     quoted = (row['quoted_summary'] or '').strip()
     if quoted:
         lines.extend(['', '【被引用的原问题摘要】', quoted])
@@ -864,11 +1218,11 @@ def _fallback_to_new_task(root, fwd, reason_text, now):
 
 
 def _format_forwarded_receipt(fwd):
-    code = fwd['session_code'] or derive_session_code(fwd['thread_id'])
+    tid = fwd['thread_id']
+    code = fwd['session_code'] or derive_session_code(tid)
     title = clean_title(fwd['title'] or '')
-    if title:
-        return f'已转交原 Agent〔{code}〕（{title}）。'
-    return f'已转交原 Agent〔{code}〕。'
+    head = f'已转交原 Agent〔{code}〕（{title}）。' if title else f'已转交原 Agent〔{code}〕。'
+    return f'{head}\n会话ID：{tid}' if tid else head
 
 
 def next_due(c, now=None):
@@ -999,8 +1353,9 @@ def process_pending(root, *, now=None):
                 "UPDATE agent_relay_forwards SET state='sending', updated_at=? WHERE mid=? AND state='checking'",
                 (now_ts, mid),
             )
+            refs = resolve_agent_references(c, root, fwd['reply_text'], chatid=source_item.get('chatid') or '')
 
-        payload = format_forwarded_message(fwd, source_item=source_item)
+        payload = format_forwarded_message(fwd, source_item=source_item, references=refs)
         try:
             res = t3_client.send_message(root, tid, payload, wait=False, timeout=30)
         except Exception as exc:

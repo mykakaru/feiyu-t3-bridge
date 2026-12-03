@@ -240,12 +240,23 @@ def freeze(c, case, header, rows, watch=None):
         records.append((board, letter, *(item.get(k) or '' for k in FIELDS)))
         def label(key):
             return ' '.join(str(item.get(key) or '').split()).encode()[:160].decode(errors='ignore')
-        lines.append(f"[{letter}] {label('project_title')} · {label('title')} · {DISPLAY_STATUS.get(item['status'], label('status'))} {label('model')}".rstrip())
-        if watch:
-            lines[-1] += _context_badge(watch.get(item.get('thread_id')))
+        status_text = DISPLAY_STATUS.get(item['status'], label('status'))
+        model_text = label('model')
+        badge = _context_badge(watch.get(item.get('thread_id'))) if watch else ''
+        meta = f"状态：{status_text}"
+        if model_text:
+            meta += f" | 模型：{model_text}"
+        if badge:
+            meta += badge
+        lines.append('')
+        lines.append(f"[{letter}] {label('project_title')} · {label('title')}")
+        lines.append(f"    {meta}")
     if not records:
+        lines.append('')
         lines.append('当前没有符合条件的事项。')
-    lines.append(f'—— 看板〔{board}〕| 引用本条回复：「A 详情/进度」「A 继续...」「B 取消/停下」「C 归档」「A、B 归档」')
+    lines.append('')
+    lines.append(f'—— 看板〔{board}〕')
+    lines.append('引用本条回复：「A 详情/进度」「A 继续...」「B 取消/停下」「C 归档」「A、B 归档」')
     body = '\n'.join(lines)
     c.execute('INSERT INTO status_boards VALUES(?,?,?,?,?,?)', (board, case['bot_channel'], case['chat'],
               case['sender'], body, sha256(body.encode()).hexdigest()))
@@ -298,7 +309,7 @@ def operate(root, cmd, item):
     if action == 'send':
         res = t3_client.send_message(root, tid, prompt, wait=False)
         if res.get('exit_code') == 0:
-            return f"已转交 [{cmd['slot']}]"
+            return f"已转交 [{cmd['slot']}] · 会话ID：{tid}"
         return '未确认转交。' + str(res.get('error') or '请查看原线程')
     if action == 'cancel':
         snap = t3_client.inspect_thread_runtime(root, tid, active_only=True)

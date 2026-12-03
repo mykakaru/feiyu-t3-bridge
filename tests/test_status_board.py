@@ -1,9 +1,4 @@
 """Owner DM intake -> frozen letter -> durable command -> receipt (all transports mocked)."""
-import sys as _sys
-from pathlib import Path as _Path
-_BRIDGE_DIR = str(_Path(__file__).resolve().parent.parent / 'bridge')
-if _BRIDGE_DIR not in _sys.path:
-    _sys.path.insert(0, _BRIDGE_DIR)
 from contextlib import closing
 import hashlib
 import json
@@ -214,3 +209,81 @@ class BoardTests(unittest.TestCase):
         self.assertIn(qid,self.receipt(cid))
         with business.db(self.root) as c:
             self.assertEqual(tuple(c.execute('SELECT state,answer_text FROM clarifications').fetchone()),('answered','按方案2做'))
+
+    def test_send_receipt_carries_session_id_for_followup_or_new_task(self):
+        self.create_projection()
+        tid_a = 'mcp:11111111-1111-1111-1111-111111111111'
+        tid_b = 'mcp:22222222-2222-2222-2222-222222222222'
+        tid_c = 'mcp:33333333-3333-3333-3333-333333333333'
+        with closing(sqlite3.connect(self.home / 'userdata/statev2.sqlite')) as c:
+            now_iso = business.utc(time.time() + 10)
+            for idx, (tid, status) in enumerate([(tid_a, 'failed'), (tid_b, 'failed'), (tid_c, 'failed')]):
+                c.execute(
+                    'INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?,?,?,?,?)',
+                    (tid, f'MCP任务 {idx}', 'p', business.utc(time.time() + 30 - idx), json.dumps({'modelSelection': {'model': 'fixture'}}), None, None),
+                )
+                c.execute(
+                    'INSERT INTO orchestration_v2_projection_runs VALUES (?,?,?,?,?,NULL)',
+                    (tid, 1, tid + ':run', status, '{}'),
+                )
+            c.commit()
+        board_id = self.message('board_r', '【看状态】')
+        board.process_pending(self.root)
+        board_body = self.receipt(board_id)
+
+        with patch.object(t3_client, 'show_thread', return_value={'thread': {'threadId': tid_c, 'archived': False}}), \
+             patch.object(t3_client, 'send_message', return_value={'exit_code': 0}) as send:
+            fwd_cid = self.message('send_c', 'C 继续', quotes=[board_body])
+            board.process_pending(self.root)
+        fwd_receipt = self.receipt(fwd_cid)
+        self.assertIn(f'[C] 已转交 [C] · 会话ID：{tid_c}', fwd_receipt)
+
+        # 1. Quoting the forwarded receipt with plain text -> targeted append to tid_c
+        sent = []
+        with patch.object(t3_client, 'show_thread', return_value={'thread': {'threadId': tid_c, 'archived': False, 'status': 'idle'}}), \
+             patch.object(t3_client, 'send_message', side_effect=lambda r, t, m, **kw: (sent.append((t, m)), {'exit_code': 0, 'thread_id': t, 'run_id': 'r_follow'})[1]):
+            follow_cid = self.message('follow_c', '顺便把日志等级改成 debug', quotes=[fwd_receipt])
+            self.assertEqual(len(sent), 1)
+            self.assertEqual(sent[0][0], tid_c)
+            self.assertIn('顺便把日志等级改成 debug', sent[0][1])
+            follow_receipt = self.receipt(follow_cid)
+            self.assertIn(f'会话ID：{tid_c}', follow_receipt)
+
+        # 2. Quoting the forwarded receipt with 【新任务】 or 新开： -> opens new T3 task carrying quoted context
+        with patch.object(t3_client, 'show_thread') as mock_show, \
+             patch.object(t3_client, 'send_message') as mock_send:
+            new1 = self.message('new_c1', '【新任务】总结刚才这个会话的改动', quotes=[fwd_receipt])
+            new2 = self.message('new_c2', '新开：另起一个对比实验', quotes=[fwd_receipt])
+            mock_show.assert_not_called()
+            mock_send.assert_not_called()
+        import request_flow
+        with business.db(self.root) as c:
+            ack1 = request_flow.ack_text(c, c.execute('SELECT * FROM cases WHERE id=?', (new1,)).fetchone())
+            ack2 = request_flow.ack_text(c, c.execute('SELECT * FROM cases WHERE id=?', (new2,)).fetchone())
+        self.assertIn(f'已携引用会话 {tid_c} 上下文按新任务办理', ack1)
+        self.assertIn(f'已携引用会话 {tid_c} 上下文按新任务办理', ack2)
+        with t3_dispatch.db(self.root) as tc:
+            self.assertEqual(tc.execute('SELECT COUNT(*) FROM t3_jobs').fetchone()[0], 2)
+
+        # 3. Multi-slot forward receipt requires explicit slot/session selector and rejects ambiguous plain reply
+        with patch.object(t3_client, 'show_thread', return_value={'thread': {'archived': False}}), \
+             patch.object(t3_client, 'send_message', return_value={'exit_code': 0}):
+            multi_cid = self.message('send_ab', 'A、B 先检查状态', quotes=[board_body])
+            while board.process_pending(self.root):
+                pass
+        multi_receipt = self.receipt(multi_cid)
+        self.assertIn(f'会话ID：{tid_a}', multi_receipt)
+        self.assertIn(f'会话ID：{tid_b}', multi_receipt)
+
+        with patch.object(t3_client, 'send_message') as mock_send:
+            amb_cid = self.message('amb_multi', '继续执行吧', quotes=[multi_receipt])
+            mock_send.assert_not_called()
+        self.assertIn('包含多个 Agent 会话', self.receipt(amb_cid))
+
+        sent_b = []
+        with patch.object(t3_client, 'show_thread', return_value={'thread': {'threadId': tid_b, 'archived': False, 'status': 'idle'}}), \
+             patch.object(t3_client, 'send_message', side_effect=lambda r, t, m, **kw: (sent_b.append((t, m)), {'exit_code': 0, 'thread_id': t, 'run_id': 'r_b'})[1]):
+            self.message('pick_b', 'B 再补充一份测试报告', quotes=[multi_receipt])
+        self.assertEqual(len(sent_b), 1)
+        self.assertEqual(sent_b[0][0], tid_b)
+        self.assertIn('再补充一份测试报告', sent_b[0][1])

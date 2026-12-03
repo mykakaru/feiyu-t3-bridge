@@ -23,6 +23,11 @@
     "model": "gemini-4-neon",
     "effort": "high"
   },
+  "group_qa_model": {
+    "provider": "antigravity",
+    "model": "gemini-4-hydrogen",
+    "effort": "low"
+  },
   "clarification_mode": "strict",
   "regular_slots": 4,
   "light_slots": 8,
@@ -44,5 +49,12 @@
   "thread_failure_alert_recency_seconds": 7200,
   "stall_watch_enabled": true,
   "stall_watch_threshold_seconds": 1800,
-  "stall_watch_exempt_threads": []
+  "stall_watch_exempt_threads": [],
+  "thread_alert_cooldown_seconds": 1800,
+  "thread_recovery_enabled": true,
+  "thread_recovery_max_attempts": 2,
+  "thread_recovery_cooldown_seconds": 300,
+  "thread_recovery_daily_cap": 20,
+  "thread_recovery_max_concurrent": 2,
+  "thread_recovery_timeout_seconds": 600
 }

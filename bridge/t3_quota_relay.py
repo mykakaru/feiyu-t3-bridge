@@ -133,10 +133,10 @@ def is_pool_exhausted(root, pool, *, now=None):
 
 
 def _choose(pool, lightweight, catalog, cooldowns):
-    neon = ('antigravity', 'gemini-4-neon', 'high')
-    gpt = ('codex', 'gpt-6.2-sol', 'medium') if lightweight and pool == GEMINI else ('codex', 'gpt-6.2-astra', 'high')
+    neon = ('antigravity', 'gemini-4-neon', 'high', None)
+    gpt = ('codex', 'gpt-6.2-sol', 'medium', None) if lightweight and pool == GEMINI else ('codex', 'gpt-6.2-astra', 'high', None)
     candidates = {SHARED: [neon, gpt], GEMINI: [gpt], CODEX: [neon]}.get(pool, [])
-    for provider, model, effort in candidates:
+    for provider, model, effort, tier in candidates:
         target_pool = pool_for_model(provider, model)
         if target_pool in cooldowns or not catalog['providers'].get(provider, {}).get('enabled'):
             continue
@@ -145,12 +145,14 @@ def _choose(pool, lightweight, catalog, cooldowns):
                 continue
             key = entry.get('option_id')
             options = {key: effort} if key and effort in entry.get('efforts', []) else {}
+            if tier and tier in entry.get('service_tiers', []):
+                options['serviceTier'] = tier
             if provider == 'antigravity' and not options:
                 continue
             role = ('cross_pool_executor' if provider == 'codex' else
                     'first_responder_commander' if pool == SHARED else 'cross_pool_commander')
             return dict(ok=True, provider=provider, model=model, pool=target_pool, options=options, role=role)
-    exhausted = candidates and all(pool_for_model(p, m) in cooldowns for p, m, _ in candidates)
+    exhausted = candidates and all(pool_for_model(p, m) in cooldowns for p, m, *_ in candidates)
     return dict(ok=False, reason='all_pools_exhausted' if exhausted else 'catalog_unavailable', cooldowns=cooldowns)
 
 
@@ -311,7 +313,8 @@ def _bind_job(conn, job, row_id, source_tid, launch, target, detail):
         "requested_effort=?,requested_options_json=?,t3_archive_after=NULL,t3_archived_at=NULL,"
         "last_event='t3_quota_relayed',detail=?,updated=? WHERE msgid=? AND t3_thread_id=? "
         "AND state='running' AND lease IS ?",
-        (tid, link, target['provider'], target['model'], next(iter(target['options'].values()), None),
+        (tid, link, target['provider'], target['model'],
+         target['options'].get('reasoningEffort') or target['options'].get('thought_level') or next(iter(target['options'].values()), None),
          json.dumps(target['options']), detail, dispatch.stamp(), job['msgid'], source_tid, job['lease']))
     if changed.rowcount:
         conn.execute('INSERT INTO log(at,msgid,kind,detail) VALUES(?,?,?,?)',
@@ -502,6 +505,8 @@ def sweep_all_t3_threads(root):
         for th in threads:
             tid, rid = th.get('threadId') or th.get('id'), th.get('latestRunId')
             if (not tid or th.get('status') not in ('failed','error') or th.get('parentThreadId')
+                or str(th.get('title') or '').startswith('【自动恢复】')
+                or str(tid).startswith(('thread:subagent:', 'thread:delegated-task:'))
                 or th.get('archived') or th.get('archivedAt') or th.get('deletedAt') or (dispatch._parse_iso_epoch(th.get('updatedAt')) or 0) < cutoff):
                 continue
             try:

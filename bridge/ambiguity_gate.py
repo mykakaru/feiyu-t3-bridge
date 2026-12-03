@@ -32,6 +32,27 @@ CONCRETE_OBJECT = re.compile(
 
 JSON_START = '<<<FEIYU_JSON>>>'
 JSON_END = '<<<END_FEIYU_JSON>>>'
+COLLEAGUE_PUSH_QUOTE_RE = re.compile(r'【群友提问待处理\s*[·•]\s*F-[0-9a-f]{6}】', re.I)
+
+
+def is_group_qa_manifest(manifest):
+    """Return True when this task is answering a group / colleague question via Feiyu bridge."""
+    if not isinstance(manifest, dict):
+        return False
+    return_route = manifest.get('return_route', 'original')
+    if return_route == 'quiet':
+        return False
+    if return_route in ('cross_group_draft', 'cross_group_direct'):
+        return True
+    if bool(manifest.get('group_reply') and manifest['group_reply'].get('role') == 'owner') and return_route in ('original', 'native_original'):
+        return True
+    anchor_mid = manifest.get('anchor_msgid')
+    anchor = next((m for m in (manifest.get('members') or []) if m.get('msgid') == anchor_mid), None)
+    if isinstance(anchor, dict):
+        for q in (anchor.get('quotes') or []):
+            if isinstance(q, str) and COLLEAGUE_PUSH_QUOTE_RE.search(q):
+                return True
+    return False
 
 
 def deterministic_check(c, root, anchor, manifest, *, model_error=None, return_route='original'):
@@ -56,7 +77,7 @@ def deterministic_check(c, root, anchor, manifest, *, model_error=None, return_r
                     'options': [
                         '按默认入口（Hydrogen High 自动判断与按需升级）执行',
                         '改用 Neon (xhigh) 执行',
-                        '改用 GPT-6.2 Astra (max) 执行',
+                        '改用 GPT-6.2 Astra (high) 执行',
                         '直接回复你想指定的准确模型名与档位',
                     ],
                 }
@@ -122,9 +143,12 @@ def deterministic_check(c, root, anchor, manifest, *, model_error=None, return_r
             ],
         }
 
-    # Contradiction 3: quiet AND send back
+    # Contradiction 3: quiet AND send back (note: "不要回群，私聊发我" is NOT a contradiction)
+    quiet_strict = bool(re.search(r'(?:仅面板|只在面板|静默|不用回复|无需回复|不要回复)', text))
+    quiet_no_group = bool(re.search(r'(?:不要回群|不用回群)', text))
+    send_group_back = bool(re.search(r'(?:发到群里|发回原群|回到群里|回复到群)', text))
     if ('pregate_contradiction_quiet' not in answered_origins
-            and QUIET_INTENT.search(text) and SEND_BACK_INTENT.search(text)):
+            and ((quiet_strict and SEND_BACK_INTENT.search(text)) or (quiet_no_group and send_group_back))):
         return {
             'origin': 'pregate_contradiction_quiet',
             'reason': '指令同时要求“静默/仅面板”与“发回消息”',
@@ -273,6 +297,7 @@ def _common_header(work, context, *, include_clarifications=True):
     is_owner_group_reply = bool(manifest.get('group_reply') and manifest['group_reply'].get('role') == 'owner')
     is_in_group_output = is_owner_group_reply and return_route in ('original', 'native_original')
     is_group_delivery = is_in_group_output or return_route in ('cross_group_draft', 'cross_group_direct')
+    is_group_qa = is_group_delivery or is_group_qa_manifest(manifest)
     route_desc = {
         'original': (
             '原群回传（由大肥鱼直接发往本群；正文须为可直接发群的干净中文答复，严禁包含本机私有路径、凭据或内部会话信息）'
@@ -298,23 +323,28 @@ def _common_header(work, context, *, include_clarifications=True):
         '## 主人原始请求',
         goal,
     ]
-    if is_group_delivery:
+    ref_agents = manifest.get('referenced_agents') or []
+    if ref_agents:
+        import agent_relay
+        ref_guide = agent_relay.format_reference_guidance(ref_agents)
+        if ref_guide:
+            lines.extend(['', ref_guide])
+    if is_group_qa:
         lines.extend([
             '',
             '## 群内回复文风与表达规范（必须遵守）',
-            '生成发往群内的 `final_answer` 时，先根据原问题遣词判断问题类型，并严格按以下标准输出：',
-            '1. **区分问题类型**：',
-            '   - **要人做事**：询问“告诉我/他该怎么做”、请求具体操作方法或排查/修改步骤等明确指向执行动作的问题。',
-            '   - **情况介绍**：询问原因、现状、机制、影响范围、怎么回事等以了解情况为主的问题，并根据原问题遣词判断对方要**简略**还是**详细**。',
-            '2. **「要人做事」回答标准**：',
-            '   - 尽量精简，按 `1. / 2. / 3.` 条目列好必须步骤，对方照做即可达成目标。',
-            '   - 没有特意追加询问时，**不做防御性说明**（不堆免责声明、边缘假设、冗余背景或额外注意事项），只保留达成目标的必要步骤。',
-            '3. **「情况介绍」回答标准**：',
-            '   - **简略介绍**（原问题只需了解核心结论或关键情况）：标准与「要人做事」一致，只提炼关键事实与核心因果，确保对方能通过情况推导出所需关键信息即可，避免详细展开。',
-            '   - **详细介绍**（原问题明确要求展开说明、完整排查、对比分析或深入解释）：按常规详细回答标准输出。',
+            '生成群内问答/草稿的 `final_answer` 时，**默认极致言简意赅、快查快答**，并严格按以下标准输出：',
+            '1. **篇幅与信息密度硬约束（默认极简）**：',
+            '   - 直奔核心答案（准确结论 / 资产名 / 路径 / 关键原因），默认控制在 **3~6 行、原则上不超过 200~300 字**。',
+            '   - **禁止写长篇八股文**：不要套多级标题、不要堆背景铺垫、不要主动列举未问到的关联资产/“容易混淆提醒”/延伸科普；对方觉得不够自然会继续追问。',
+            '   - **控制查询深度与耗时**：定位到直接证据、确认核心答案即可立刻收口回复；**严禁**为了简单查名/查路径去跑长时间全盘扫描或后台穷举任务。',
+            '2. **区分问题类型**：',
+            '   - **要人做事**：按 `1. / 2. / 3.` 条目列好必须步骤，对方照做即可达成目标；没有特意追加询问时，**不做防御性说明**（不堆免责声明、边缘假设或额外注意事项）。',
+            '   - **情况介绍**：默认走**简略介绍**，只提炼关键事实与核心因果，让对方能据此拿到所需信息即可，避免展开。',
+            '   - 仅当原问题明确要求「详细说明 / 完整排查 / 对比分析 / 展开讲讲」时，才放宽篇幅详细展开。',
         ])
         if is_in_group_output:
-            lines.append('4. **群内编号标注**：消息桥会自动在原群答复末尾统一附加 `7 位任务编号` 与 `Agent ID`，`final_answer` 正文中不要重复手写。')
+            lines.append('3. **群内编号标注**：消息桥会自动在原群答复末尾统一附加 `7 位任务编号` 与 `Agent ID`，`final_answer` 正文中不要重复手写。')
     quotes = [q.strip() for q in (anchor.get('quotes') or []) if isinstance(q, str) and q.strip()]
     related = manifest.get('related') or []
     if quotes or related:
@@ -358,6 +388,26 @@ def _common_header(work, context, *, include_clarifications=True):
         for item in manifest['clarification_history']:
             lines.append(f'- [{item["qid"]} 第{item["round_no"]}轮] 原问题：{item["reason"]} -> 主人答复：{item["answer"]}')
     return '\n'.join(lines)
+
+
+def build_group_qa_prompt(work, context, qa_model, escalation_model, strict=True):
+    qa_p = (qa_model or {}).get('provider', 'antigravity')
+    qa_m = (qa_model or {}).get('model', 'gemini-4-hydrogen')
+    qa_e = (qa_model or {}).get('effort') or 'default'
+    esc_p = (escalation_model or {}).get('provider', 'antigravity')
+    esc_m = (escalation_model or {}).get('model', 'gemini-4-neon')
+    esc_e = (escalation_model or {}).get('effort', 'high')
+    body = f'''{_common_header(work, context)}
+
+## 你的角色：群内快速问答助手（{qa_p} / {qa_m} {qa_e} · 快答精简模式）
+本任务来自群内提问或群友问题代查，核心目标是**快查快答、极致言简意赅**：
+1. **快查收口**：用最少步骤查明直接证据（例如准确资产名、路径、蓝图/代码状态或直接答案）后立刻完成；**严禁**跑耗时全盘扫描、后台穷举或做超出提问范围的深度体检。
+2. **言简意赅**：`final_answer` 默认控制在 **3~6 行（原则上 ≤ 200~300 字）**，直给核心结论/名字/路径/必要步骤，**禁止长篇八股文、多级标题套话、冗余背景和未问到的延伸补充**。对方觉得不够自然会继续追问；仅当原问题明确要求“详细说明/完整排查”时再展开。
+3. **轻重分流**：普通群内问答、查资产、查路径、机制说明一律当前直接返回 `"action": "COMPLETED"`，不要升级。只有主人明确要求修改游戏主工程代码/资产、录屏剪辑或复杂多 Agent 任务时，才返回 `"action": "ESCALATE", "workload_tier": "heavy"` 转交 `{esc_p} / {esc_m} ({esc_e})`。
+4. **适度清晰度门禁**：仅在存在明显矛盾、目标对象无法区分或必须写操作确认时返回 `"action": "ASK"`；简单明确的只读提问不要过度追问拖慢回复。
+{PROTOCOL_FOOTER}
+'''
+    return body
 
 
 def build_triage_prompt(work, context, escalation_model, strict=True):
@@ -406,7 +456,7 @@ def build_escalated_prompt(work, context, triage_info, strict=True):
 2. **择优执行或多 Agent 协同**：
    - 查阅 `~/.agent-hub/routing/model-capability-matrix.toml`（如存在）与 `orchestrator_capabilities`，结合当前可用模型能力选择最佳策略：
      - 若你自己（当前高阶模型）最适配（如原生视频/视觉审美、中文设计方案、跨模态综合等）-> 直接高质量完成；
-     - 若任务属于深层 C++/二进制逆向/大规模 P4/UEBridge 严格工程或复杂算法 -> 用 `delegate_task` 委派给最适配模型（如 `codex / gpt-6.2-astra` `max` 或 `gpt-6.2-sol` `xhigh`），并在验收后整合结论；
+     - 若任务属于深层 C++/二进制逆向/大规模 P4/UEBridge 严格工程或复杂算法 -> 按 `~/.agent-hub/routing/routing_tool.py advise` 与 `model-capability-matrix.toml` 的实时水位分档，用 `delegate_task` 委派给适配模型（常规如 `codex / gpt-6.2-astra` `high` 或 `gpt-6.2-sol` `medium`），并在验收后整合结论；
      - 若属于高风险架构设计、多方案博弈或需要交叉审查 -> 组织 2~3 个不同优势模型的 `delegate_task` 多 Agent 讨论与互审，汇总最终结论。
    - 遵守单写者原则（同一文件/UE/P4 仅一个写者）及所有个人 Skills 规范。
 3. **如实记录实际参与模型**：在 `used_models` 中列出真实执行/讨论的模型与档位。

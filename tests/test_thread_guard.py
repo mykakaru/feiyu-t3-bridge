@@ -311,5 +311,233 @@ class FeiyuAuthReconnectTests(unittest.TestCase):
         self.assertEqual((Path(job['workspace']) / 'result.txt').read_text(encoding='utf-8').strip(), '重连完成')
 
 
+class ThreadRecoveryAgentTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.now = 1_800_000_000.0
+        self.cfg = dict(
+            quota_relay_enabled=True,
+            auth_reconnect_enabled=True,
+            auth_reconnect_max_attempts=2,
+            auth_reconnect_cooldown_seconds=60,
+            auth_reconnect_daily_cap=24,
+            auth_reconnect_recency_seconds=7200,
+            auth_reconnect_notify_after_seconds=1800,
+            thread_failure_alert_enabled=True,
+            thread_failure_alert_recency_seconds=7200,
+            thread_alert_cooldown_seconds=1800,
+            thread_recovery_enabled=True,
+            thread_recovery_max_attempts=2,
+            thread_recovery_cooldown_seconds=300,
+            thread_recovery_timeout_seconds=600,
+            thread_recovery_daily_cap=20,
+            thread_recovery_max_concurrent=2,
+            stall_watch_enabled=True,
+            stall_watch_threshold_seconds=1800,
+            tasks_root=str(self.root / 'tasks'),
+            t3_project_id='p-feiyu',
+            t3_home=str(self.root / 'fixture-home'),
+        )
+        (self.root / 't3-bridge-config.json').write_text(json.dumps(self.cfg), encoding='utf-8')
+        self.projects = [
+            dict(project_id='p-manual', title='Dev2', workspace_root=str(self.root)),
+            dict(project_id='p-feiyu', title='肥鱼任务', workspace_root=str(self.root)),
+        ]
+        self.enterContext(patch.object(client, 'list_active_projects', return_value=self.projects))
+        self.ask = self.enterContext(patch.object(private_bot_control, 'ask_owner', return_value={'success': True}))
+        self.auth = self.enterContext(patch.object(private_bot_control, 'status', return_value={'authenticated': True}))
+        self.catalog = {
+            'providers': {
+                'codex': {'enabled': True},
+                'antigravity': {'enabled': True},
+                'opencode': {'enabled': True},
+            },
+            'models': [
+                {'provider': 'codex', 'id': 'gpt-6.2-sol', 'option_id': 'reasoningEffort', 'efforts': ['low', 'max'], 'service_tiers': ['priority', 'ultrafast']},
+                {'provider': 'antigravity', 'id': 'gemini-4-neon', 'option_id': 'thought_level', 'efforts': ['high']},
+                {'provider': 'opencode', 'id': 'openai/gpt-6.2-sol', 'option_id': None, 'efforts': [], 'service_tiers': []},
+            ],
+        }
+        self.enterContext(patch.object(client, 'live_catalog', return_value=self.catalog))
+        self.threads = {}
+        self.runtimes = {}
+        self.mcp_active = set()
+        self.enterContext(
+            patch.object(
+                client,
+                'list_threads',
+                side_effect=lambda root, p, **kw: [
+                    v['thread'] for v in self.threads.values() if v['thread']['projectId'] == p
+                ],
+            )
+        )
+        self.enterContext(patch.object(client, 'show_thread', side_effect=lambda root, tid, **kw: self.threads[tid]))
+        self.enterContext(
+            patch.object(
+                client,
+                'inspect_thread_runtime',
+                side_effect=lambda root, tid, **kw: self.runtimes.get(tid, {}),
+            )
+        )
+        self.enterContext(
+            patch.object(
+                client,
+                'inspect_mcp_creator_active',
+                side_effect=lambda root, tid: tid in self.mcp_active,
+            )
+        )
+        with guard._db(self.root) as db:
+            db.execute("UPDATE thread_guard_meta SET value=? WHERE key='guard_enabled_at'", (_iso(self.now - 3600),))
+
+    def add_thread(self, tid='t1', project_id='p-manual', status='failed', run_id='r1',
+                   provider='opencode', model='opencode/big-pickle',
+                   error_msg='Free usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models.',
+                   title='测试任务', updated_offset=-20, completed_offset=-20, **extra):
+        th = dict(
+            threadId=tid,
+            projectId=project_id,
+            latestRunId=run_id,
+            title=title,
+            status=status,
+            updatedAt=_iso(self.now + updated_offset),
+            providerInstanceId=provider,
+            model=model,
+            lastError=error_msg if status in ('failed', 'error') else None,
+        )
+        th.update(extra)
+        self.threads[tid] = {'thread': th, 'messages': []}
+        self.runtimes[tid] = {
+            'run_status': status,
+            'run_provider': provider,
+            'run_model': model,
+            'completed_at': _iso(self.now + completed_offset) if status in ('failed', 'error') else None,
+            'error_items': [{'message': error_msg}] if error_msg and status in ('failed', 'error') else [],
+            'user_stopped': False,
+            'subagents': [],
+        }
+        return th
+
+    def test_recovery_agent_fixes_opencode_failure_silently_without_alerting_owner(self):
+        self.add_thread('t-oc', provider='opencode', model='opencode/big-pickle')
+        with patch.object(
+            client, 'start_thread',
+            return_value={'exit_code': 0, 'thread_id': 'rec-1', 'run_id': 'rr1'},
+        ) as start:
+            guard.sweep_all_threads(self.root, now=self.now)
+
+        start.assert_called_once()
+        self.assertEqual(start.call_args.args[1], 'p-feiyu')
+        self.assertEqual(start.call_args.args[2], 'codex')
+        self.assertEqual(start.call_args.args[3], 'gpt-6.2-sol')
+        self.assertTrue(start.call_args.args[4].startswith(guard.RECOVERY_TITLE_PREFIX))
+        self.ask.assert_not_called()
+
+        # Recovery thread stays skipped by guard while running
+        self.add_thread(
+            'rec-1', project_id='p-feiyu', status='running', run_id='rr1',
+            provider='codex', model='gpt-6.2-sol', error_msg='', title=f'{guard.RECOVERY_TITLE_PREFIX}测试任务',
+        )
+        self.runtimes['rec-1']['last_turn_item_at'] = _iso(self.now - 3000)
+        guard.sweep_all_threads(self.root, now=self.now + 30)
+        self.ask.assert_not_called()
+
+        # Recovery agent completes and reports recovered; target thread resumed on new run
+        self.add_thread('t-oc', status='running', run_id='r2', provider='opencode', model='openai/gpt-6.2-sol', error_msg='')
+        self.threads['rec-1']['thread']['status'] = 'completed'
+        self.threads['rec-1']['messages'] = [{
+            'role': 'assistant',
+            'text': (
+                '已修复\n'
+                + guard.RECOVERY_JSON_START
+                + '{"outcome":"recovered","root_cause":"误选opencode免费模型","actions_taken":"切换为openai/gpt-6.2-sol并续跑","needs_owner":""}'
+                + guard.RECOVERY_JSON_END
+            ),
+        }]
+        guard.sweep_all_threads(self.root, now=self.now + 60)
+        self.ask.assert_not_called()
+        with guard._db(self.root) as db:
+            row = db.execute('SELECT status FROM t3_thread_recoveries WHERE thread_id=?', ('t-oc',)).fetchone()
+            self.assertEqual(row['status'], 'recovered')
+
+    def test_recovery_agent_escalates_once_bound_to_original_thread_and_suppresses_flood(self):
+        self.add_thread('t-bad', provider='codex', model='gpt-6.2-sol', error_msg='Permission denied on P4 depot')
+        with patch.object(
+            client, 'start_thread',
+            return_value={'exit_code': 0, 'thread_id': 'rec-bad-1', 'run_id': 'rr1'},
+        ) as start:
+            guard.sweep_all_threads(self.root, now=self.now)
+        start.assert_called_once()
+        # Avoided failing provider codex -> chose antigravity gemini-4-neon
+        self.assertEqual(start.call_args.args[2], 'antigravity')
+        self.assertEqual(start.call_args.args[3], 'gemini-4-neon')
+        self.ask.assert_not_called()
+
+        self.add_thread(
+            'rec-bad-1', project_id='p-feiyu', status='completed', run_id='rr1',
+            provider='antigravity', model='gemini-4-neon', error_msg='', title=f'{guard.RECOVERY_TITLE_PREFIX}测试任务',
+        )
+        self.threads['rec-bad-1']['messages'] = [{
+            'role': 'assistant',
+            'text': (
+                guard.RECOVERY_JSON_START
+                + '{"outcome":"escalate","root_cause":"P4 独占锁被同事持有","actions_taken":"核查 p4 opened 并尝试重连未果","needs_owner":"联系锁主释放或确认跳过"}'
+                + guard.RECOVERY_JSON_END
+            ),
+        }]
+        guard.sweep_all_threads(self.root, now=self.now + 60)
+        self.ask.assert_called_once()
+        self.assertEqual(self.ask.call_args.args[1], 't-bad')
+        self.assertIn('P4 独占锁被同事持有', self.ask.call_args.args[2])
+        self.assertIn('核查 p4 opened', self.ask.call_args.args[2])
+
+        # Repeated failures on subsequent runs within cooldown/max_attempts must NOT flood owner
+        self.add_thread('t-bad', run_id='r2', error_msg='Permission denied on P4 depot', updated_offset=100, completed_offset=100)
+        with patch.object(
+            client, 'start_thread',
+            return_value={'exit_code': 0, 'thread_id': 'rec-bad-2', 'run_id': 'rr2'},
+        ):
+            guard.sweep_all_threads(self.root, now=self.now + 120)
+        # Suppressed by 300s recovery cooldown and 1800s owner alert cooldown
+        self.assertEqual(self.ask.call_count, 1)
+
+        # Even after recovery cooldown + max attempts reached, owner alert stays suppressed inside 1800s alert cooldown
+        self.add_thread('t-bad', run_id='r3', error_msg='Permission denied on P4 depot', updated_offset=500, completed_offset=500)
+        with patch.object(
+            client, 'start_thread',
+            return_value={'exit_code': 0, 'thread_id': 'rec-bad-3', 'run_id': 'rr3'},
+        ):
+            guard.sweep_all_threads(self.root, now=self.now + 500)
+        self.add_thread(
+            'rec-bad-3', project_id='p-feiyu', status='completed', run_id='rr3',
+            provider='antigravity', model='gemini-4-neon', error_msg='', title=f'{guard.RECOVERY_TITLE_PREFIX}测试任务',
+        )
+        self.threads['rec-bad-3']['messages'] = [{
+            'role': 'assistant',
+            'text': guard.RECOVERY_JSON_START + '{"outcome":"escalate","root_cause":"still locked","actions_taken":"retried","needs_owner":"unlock"}' + guard.RECOVERY_JSON_END,
+        }]
+        guard.sweep_all_threads(self.root, now=self.now + 540)
+        self.assertEqual(self.ask.call_count, 1)
+
+    def test_skips_active_mcp_creator_threads_and_recovers_stalled_threads(self):
+        mcp_tid = 'thread:mcp:3abd7dcd-809e-4104-83f8-379494acfc4d:a8fdaed5-e73f-48eb-89fe-6cd84ab4409e:0'
+        self.add_thread(mcp_tid, createdBy='agent', creationSource='mcp')
+        self.mcp_active.add(mcp_tid)
+
+        self.add_thread('t-stall', status='running', run_id='rs1', provider='antigravity', model='gemini-4-neon', error_msg='')
+        self.runtimes['t-stall']['last_turn_item_at'] = _iso(self.now - 1900)
+
+        with patch.object(
+            client, 'start_thread',
+            return_value={'exit_code': 0, 'thread_id': 'rec-stall', 'run_id': 'rr1'},
+        ) as start:
+            guard.sweep_all_threads(self.root, now=self.now)
+
+        # Only t-stall triggers recovery; active-parent MCP thread is ignored
+        start.assert_called_once()
+        self.assertIn('stall', start.call_args.args[5])
+        self.assertIn('t-stall', start.call_args.args[5])
+        self.ask.assert_not_called()
+
+
 if __name__ == '__main__':
     unittest.main()

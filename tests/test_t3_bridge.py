@@ -12,11 +12,6 @@ Covers all 5 acceptance gates:
 """
 from __future__ import annotations
 
-import sys as _sys
-from pathlib import Path as _Path
-_BRIDGE_DIR = str(_Path(__file__).resolve().parent.parent / 'bridge')
-if _BRIDGE_DIR not in _sys.path:
-    _sys.path.insert(0, _BRIDGE_DIR)
 import hashlib
 import json
 from pathlib import Path
@@ -954,7 +949,7 @@ class FeiyuT3BridgeTests(unittest.TestCase):
         import group_relay
         import private_bot_control
 
-        room_id = 'wrk_fixture_group_01xxxxxxxxxx'
+        room_id = 'wrk_fixture_group_02xxxxxxxxxx'
         fake_sessions = {
             'sessions': [
                 {'chat_id': CLI_OWNER, 'chat_name': '示例主人', 'chat_type': 'single', 'last_msg_time': '2026-11-21 14:00:00'},
@@ -1119,11 +1114,11 @@ class FeiyuT3BridgeTests(unittest.TestCase):
         """Model-assisted target_group judgment, local speaker clues, <=3 narrowing ASK, private cancel, and fail-closed verification."""
         import group_relay
 
-        room_ai = 'wrk_fixture_group_01xxxxxxxxxx'
-        room_rig = 'wrk_fixture_group_02xxxxxxxxxx'
-        room_peter = 'wrk_fixture_group_03xxxxxxxxxx'
-        room_gong = 'wrk_fixture_group_04xxxxxxxxxx'
-        room_grab = 'wrk_fixture_group_05xxxxxxxxxx'
+        room_ai = 'wrk_fixture_group_02xxxxxxxxxx'
+        room_rig = 'wrk_fixture_group_03xxxxxxxxxx'
+        room_peter = 'wrk_fixture_group_04xxxxxxxxxx'
+        room_gong = 'wrk_fixture_group_05xxxxxxxxxx'
+        room_grab = 'wrk_fixture_group_06xxxxxxxxxx'
 
         fake_sessions = {
             'sessions': [
@@ -1149,13 +1144,13 @@ class FeiyuT3BridgeTests(unittest.TestCase):
             raise AssertionError(f'unexpected cli call: {args}')
 
         # Seed local SQLite group sources so unnamed groups have real recent speaker/mention clues.
-        self.drop_msg('src_peter_1', '@大肥鱼 @alice(示例成员A) 体积火 VDB 方案怎么优化', sender='U_FIXTURE_0001', chat=room_peter, chattype='group')
-        self.drop_msg('src_gong_1', '@大肥鱼 示例成员B问桥接软件怎么打包成 skill', sender='U_FIXTURE_0002', chat=room_gong, chattype='group')
-        self.drop_msg('src_rig_1', '@大肥鱼 男主空手疾跑的动画路径是什么', sender='U_FIXTURE_0003', chat=room_rig, chattype='group')
+        self.drop_msg('src_peter_1', '@大肥鱼 @alice(示例成员A) 体积火 VDB 方案怎么优化', sender='U_FIXTURE_0002', chat=room_peter, chattype='group')
+        self.drop_msg('src_gong_1', '@大肥鱼 示例成员B问桥接软件怎么打包成 skill', sender='U_FIXTURE_0003', chat=room_gong, chattype='group')
+        self.drop_msg('src_rig_1', '@大肥鱼 男主空手疾跑的动画路径是什么', sender='U_FIXTURE_0004', chat=room_rig, chattype='group')
         with patch('wecom_cli.cli_call', side_effect=fake_cli), patch.object(t3_dispatch, 'cli_call', side_effect=fake_cli):
             work.reconcile(self.root)
 
-        # 1. Fast path unchanged: unique contiguous substring "ai测试" binds deterministically with zero pending_model_selection.
+        # 1. Fast path unchanged: unique contiguous substring "ai咨询" binds deterministically with zero pending_model_selection.
         with patch('wecom_cli.cli_call', side_effect=fake_cli):
             self.drop_msg('m_fast_1', '查一下AI测试方法，发到ai测试')
             work.reconcile(self.root)
@@ -1228,10 +1223,10 @@ class FeiyuT3BridgeTests(unittest.TestCase):
             pass
         self.assertTrue(any(s['chat_id'] == room_rig and 'AS_Hero_Sprint' in s['markdown']['content'] for s in sends))
 
-        # 3. Speaker clue on unnamed group ("发到peter的那个群") -> local @alice(示例成员A) ranks unnamed group #1,
+        # 3. Speaker clue on unnamed group ("发到alice的那个群") -> local @alice(示例成员A) ranks unnamed group #1,
         #    model narrows to <=3 candidates -> ASK -> owner replies "A" -> resumes & binds -> draft preview!
         with patch('wecom_cli.cli_call', side_effect=fake_cli):
-            self.drop_msg('m_peter', '整理下体积火方案，发到peter的那个群')
+            self.drop_msg('m_peter', '整理下体积火方案，发到alice的那个群')
             work.reconcile(self.root)
         cid_peter = work.key('m_peter')
         with work.db(self.root) as c:
@@ -1372,7 +1367,7 @@ class FeiyuT3BridgeTests(unittest.TestCase):
         import request_flow
 
         rooms = [
-            {'chat_id': f'wrk_fixture_room_{i:02d}xxxxxxxxxx', 'chat_name': f'测试群{i:02d}', 'chat_type': 'group', 'last_msg_time': f'2026-11-21 10:{i:02d}:00'}
+            {'chat_id': f'wrkSFfCgAAroom{i:02d}xxxxxxxxxx', 'chat_name': f'测试群{i:02d}', 'chat_type': 'group', 'last_msg_time': f'2026-11-21 10:{i:02d}:00'}
             for i in range(1, 26)
         ]
         rooms[0]['chat_name'] = '角色动作联调群'
@@ -1433,10 +1428,74 @@ class FeiyuT3BridgeTests(unittest.TestCase):
         self.assertIsNone(group_relay.parse_group_target('帮我查一下发给他们'))
         self.assertEqual(group_relay.parse_group_target('请处理F-ABCDEF后回复')['value'], 'F-ABCDEF')
 
+        # 1b. Generalized natural self/current-bot expressions ("发我/发给我看/发到我这/审阅" etc.)
+        #     keep personal-to-personal and group-to-group without misrouting to cross_group_draft or needs_destination
+        for self_phrase in (
+            '在企微说发我/发给我看等内容，默认是结果发克劳德',
+            '查完把结果发给我看',
+            '做完发我看看',
+            '做好发给我审阅一下',
+            '结果发到我这里来',
+            '答复发回给我过目',
+            '结论发回当前会话',
+            '别发群里，发给我看看',
+            '结果发给克劳德看看',
+        ):
+            self.assertEqual(
+                request_flow.destination({'direct': self_phrase, 'chattype': 'single', 'bot_channel': 'private_bot', 'quotes': []}, True),
+                'original',
+                msg=self_phrase,
+            )
+            self.assertIsNone(group_relay.parse_group_target(self_phrase), msg=self_phrase)
+        self.assertEqual(
+            request_flow.destination({'direct': '结果发到我这再看看', 'chattype': 'single', 'bot_channel': 'feiyu', 'quotes': []}, True),
+            'original',
+        )
+        self.assertEqual(
+            group_relay.parse_group_target('发到我这再看看，确认后发到AI测试群'),
+            {'kind': 'name', 'value': 'AI测试群', 'mode': 'draft'},
+        )
+        self.assertEqual(
+            request_flow.destination({'direct': '查完把结果发给大肥鱼', 'chattype': 'single', 'bot_channel': 'private_bot', 'quotes': []}, True),
+            'needs_destination',
+        )
+        self.assertEqual(
+            request_flow.destination({'direct': '查完把结果发到外部邮箱', 'chattype': 'single', 'bot_channel': 'private_bot', 'quotes': []}, True),
+            'needs_destination',
+        )
+        self.assertNotEqual(
+            request_flow.destination({'direct': '查完把结果发给张三', 'chattype': 'single', 'bot_channel': 'private_bot', 'quotes': []}, True),
+            'original',
+        )
+        for grp_phrase in ('@大肥鱼 帮我查一下，结果发我', '@大肥鱼 查完把结果发给我看', '@大肥鱼 做完发我看看'):
+            self.assertEqual(
+                request_flow.destination({'direct': grp_phrase, 'chattype': 'group', 'quotes': []}, True),
+                'original',
+                msg=grp_phrase,
+            )
+        for grp_priv_phrase in ('@大肥鱼 查完私聊发我看看', '@大肥鱼 不要回群，发我看看'):
+            self.assertEqual(
+                request_flow.destination({'direct': grp_priv_phrase, 'chattype': 'group', 'quotes': []}, True),
+                'owner_private',
+                msg=grp_priv_phrase,
+            )
+        self.assertEqual(
+            request_flow.destination({'direct': '@大肥鱼 查完结果发到另一个群', 'chattype': 'group', 'quotes': []}, True),
+            'needs_destination',
+        )
+        with work.db(self.root) as c:
+            self.assertIsNone(
+                ambiguity_gate.deterministic_check(c, self.root, {'direct': '不要回群，私聊发我', 'chattype': 'group', 'quotes': []}, {'members': []}),
+            )
+            self.assertEqual(
+                ambiguity_gate.deterministic_check(c, self.root, {'direct': '仅面板静默，私聊发我', 'chattype': 'group', 'quotes': []}, {'members': []})['origin'],
+                'pregate_contradiction_quiet',
+            )
+
         # 2. Clue redaction (full path + credentials exclude mentions too) & 25th-group ranking before cap
-        self.drop_msg('s25_ok', '@大肥鱼 @special_peer(阿特) 讨论暗黑地牢关卡', sender='U_FIXTURE_0004', chat=room_25, chattype='group')
-        self.drop_msg('s25_path', '@大肥鱼 看下 C:\\Users\\alice\\top_secret.txt 里的东西', sender='U_FIXTURE_0004', chat=room_25, chattype='group')
-        self.drop_msg('s25_cred', '@大肥鱼 @leak_user api_key=sk-1234567890abcdefg', sender='U_FIXTURE_0004', chat=room_25, chattype='group')
+        self.drop_msg('s25_ok', '@大肥鱼 @special_peer(阿特) 讨论暗黑地牢关卡', sender='U_FIXTURE_0005', chat=room_25, chattype='group')
+        self.drop_msg('s25_path', '@大肥鱼 看下 C:\\Users\\alice\\top_secret.txt 里的东西', sender='U_FIXTURE_0005', chat=room_25, chattype='group')
+        self.drop_msg('s25_cred', '@大肥鱼 @leak_user api_key=sk-1234567890abcdefg', sender='U_FIXTURE_0005', chat=room_25, chattype='group')
         with patch('wecom_cli.cli_call', side_effect=fake_cli):
             work.reconcile(self.root)
             self.drop_msg('m_find25', '整理下关卡思路，发到阿特那个群')
@@ -1708,7 +1767,7 @@ class FeiyuT3BridgeTests(unittest.TestCase):
         with work.db(self.root, True) as c:
             draft_d = group_relay.create_draft(
                 c, case_id=cid_y, bot_channel='feiyu', owner_chat=CLI_OWNER, owner_sender=CLI_OWNER,
-                target_chat_id='wrk_fixture_group_01xxxxxxxxxx', target_chat_name='AI测试群',
+                target_chat_id='wrk_fixture_group_02xxxxxxxxxx', target_chat_name='AI测试群',
                 body='无关的待发群草稿', state='pending_confirm', now=time.time(),
             )
             qid_z, _ = clarifications.open_question(
@@ -1869,7 +1928,7 @@ class FeiyuT3BridgeTests(unittest.TestCase):
         with work.db(self.root, True) as c:
             draft_other = group_relay.create_draft(
                 c, case_id=cid_other, bot_channel='private_bot', owner_chat=CLI_OWNER, owner_sender=CLI_OWNER,
-                target_chat_id='wrk_fixture_group_01xxxxxxxxxx', target_chat_name='AI测试群',
+                target_chat_id='wrk_fixture_group_02xxxxxxxxxx', target_chat_name='AI测试群',
                 body='无关待发草稿', state='pending_confirm', now=time.time(),
             )
             qid_other, _ = clarifications.open_question(
@@ -2411,7 +2470,7 @@ class FeiyuT3BridgeTests(unittest.TestCase):
         import group_relay
         import private_bot_control
 
-        room_id = 'wrk_fixture_group_06xxxxxx'
+        room_id = 'wrk_fixture_group_07xxxxxx'
         fake_sessions = {
             'sessions': [
                 {'chat_id': CLI_OWNER, 'chat_name': '示例主人', 'chat_type': 'single', 'last_msg_time': '2026-11-22 17:00:00'},
@@ -2544,7 +2603,7 @@ class FeiyuT3BridgeTests(unittest.TestCase):
         import group_relay
         import private_bot_control
 
-        room_id = 'wrk_fixture_group_07xxxx'
+        room_id = 'wrk_fixture_group_08xxxx'
         fake_sessions = {
             'sessions': [
                 {'chat_id': CLI_OWNER, 'chat_name': '示例主人', 'chat_type': 'single', 'last_msg_time': '2026-11-22 18:00:00'},
@@ -2651,7 +2710,7 @@ class FeiyuT3BridgeTests(unittest.TestCase):
         import private_bot_control
         import task_controls
 
-        room_id = 'wrk_fixture_group_01xxxxxxxxxx'
+        room_id = 'wrk_fixture_group_02xxxxxxxxxx'
         fake_sessions = {
             'sessions': [
                 {'chat_id': CLI_OWNER, 'chat_name': '示例主人', 'chat_type': 'single', 'last_msg_time': '2026-11-23 13:00:00'},
@@ -2817,7 +2876,7 @@ class FeiyuT3BridgeTests(unittest.TestCase):
     def test_p4_depot_paths_allowed_and_blocked_group_reply_alerts_owner_dm(self):
         import private_bot_control
 
-        manifest = {'chatid': 'wrk_fixture_p4_test', 'members': []}
+        manifest = {'chatid': 'wrkSFfCgAA-p4-test', 'members': []}
         allowed_cases = [
             '已核查 `//Example_Production/Example_Depot/...` 全库并打包脚本。',
             '验收命令：`p4 sync -f //Example_Production/Example_Depot/Client/Projects/ExampleProject/Content/07_NPC/Enemy/ExampleNPC/AS_Test.uasset`',
@@ -2842,7 +2901,7 @@ class FeiyuT3BridgeTests(unittest.TestCase):
 
         # End-to-end: group T3 answer containing an unverified smb:// path must NOT be silently swallowed;
         # it transitions group_final -> needs_public_review AND alerts the owner in Feiyu DM.
-        room_id = 'wrk_fixture_p4_alert'
+        room_id = 'wrkSFfCgAA-p4-alert'
         fake_sessions = {
             'sessions': [
                 {'chat_id': CLI_OWNER, 'chat_name': '示例主人', 'chat_type': 'single', 'last_msg_time': '2026-11-23 19:20:00'},
@@ -2924,7 +2983,7 @@ class FeiyuT3BridgeTests(unittest.TestCase):
     def test_group_style_prompt_long_truncation_and_quote_followup_linking(self):
         import private_bot_control
 
-        room_id = 'wrk_fixture_group_08xxxx'
+        room_id = 'wrk_fixture_group_09xxxx'
         fake_sessions = {
             'sessions': [
                 {'chat_id': CLI_OWNER, 'chat_name': '示例主人', 'chat_type': 'single', 'last_msg_time': '2026-11-24 11:00:00'},
@@ -2993,6 +3052,157 @@ class FeiyuT3BridgeTests(unittest.TestCase):
         with work.db(self.root) as c:
             rel = json.loads(c.execute('SELECT related FROM cases WHERE id=?', (follow_cid,)).fetchone()[0])
         self.assertEqual(rel, [grp_cid])
+
+    def test_mention_all_is_strictly_ignored_without_reply_or_push(self):
+        room_id = 'wrk_fixture_group_10xxxxxxx'
+        # 1. Pure @所有人 / @all / @全体成员 and mixed @所有人 + @大肥鱼 announcements MUST be ignored (0 case, 0 push, 0 reply)
+        self.drop_msg('mall_1', '@所有人 今天下午三点开会', sender='U_FIXTURE_0006', chat=room_id, chattype='group')
+        self.drop_msg('mall_2', '@all please check the build', sender='U_FIXTURE_0006', chat=room_id, chattype='group')
+        self.drop_msg('mall_3', '@所有人 以后有资产问题可以直接@大肥鱼 提问', sender='U_FIXTURE_0006', chat=room_id, chattype='group')
+        self.drop_msg('mall_4', '@全体成员 本周封版通知，有问题请@大肥鱼', sender=CLI_OWNER, chat=room_id, chattype='group')
+        work.reconcile(self.root)
+        with work.db(self.root) as c:
+            self.assertEqual(c.execute('SELECT count(*) FROM cases').fetchone()[0], 0)
+            self.assertEqual(c.execute('SELECT count(*) FROM chat_receipts').fetchone()[0], 0)
+            self.assertEqual(c.execute('SELECT count(*) FROM colleague_followups').fetchone()[0], 0)
+
+        # 2. Quoting an @所有人 announcement while explicitly asking @大肥鱼 MUST still work
+        self.drop_msg(
+            'mall_quote_ok',
+            '@大肥鱼 这个封版分支名是什么',
+            sender='U_FIXTURE_0006',
+            chat=room_id,
+            chattype='group',
+            quotes=['@所有人 本周封版通知'],
+        )
+        work.reconcile(self.root)
+        with work.db(self.root) as c:
+            self.assertEqual(c.execute('SELECT count(*) FROM colleague_followups').fetchone()[0], 1)
+            self.assertEqual(c.execute("SELECT count(*) FROM chat_receipts WHERE phase='colleague_push'").fetchone()[0], 1)
+
+    def test_group_qa_fast_model_concise_prompt_and_push_quote_agent_handle(self):
+        room_id = 'wrk_fixture_group_11xxxx'
+        fake_sessions = {
+            'sessions': [
+                {'chat_id': CLI_OWNER, 'chat_name': '示例主人', 'chat_type': 'single', 'last_msg_time': '2026-12-02 15:00:00'},
+                {'chat_id': room_id, 'chat_name': 'AI测试群', 'chat_type': 'group', 'last_msg_time': '2026-12-02 15:38:00'},
+            ]
+        }
+
+        def fake_cli(args):
+            if args[:4] == ['message', 'aibot', 'sessions', 'list']:
+                return fake_sessions
+            raise AssertionError(f'unexpected cli call: {args}')
+
+        # 1. Settings roundtrip supports opencode/deepseek and codex priority, and preserves group_qa_model
+        saved = settings.write_t3_preferences(
+            self.root,
+            {'provider': 'antigravity', 'model': 'gemini-4-hydrogen', 'effort': 'high'},
+            {'provider': 'antigravity', 'model': 'gemini-4-neon', 'effort': 'high'},
+            'strict',
+            group_qa_model={'provider': 'opencode', 'model': 'opencode/deepseek-v4.1-flash-free', 'effort': 'low'},
+        )
+        self.assertEqual(saved['group_qa_model'], {'provider': 'opencode', 'model': 'opencode/deepseek-v4.1-flash-free', 'effort': 'low'})
+        saved2 = settings.write_t3_preferences(
+            self.root,
+            {'provider': 'antigravity', 'model': 'gemini-4-hydrogen', 'effort': 'high'},
+            {'provider': 'antigravity', 'model': 'gemini-4-neon', 'effort': 'high'},
+            'strict',
+        )
+        self.assertEqual(saved2['group_qa_model']['model'], 'opencode/deepseek-v4.1-flash-free')
+        self.assertEqual(
+            t3_client.resolve_model_options(self.root, 'opencode', 'opencode/deepseek-v4.1-flash-free', 'low'),
+            {'variant': 'low'},
+        )
+        # Switch group_qa_model to hydrogen low for launch verification
+        settings.write_t3_preferences(
+            self.root,
+            {'provider': 'antigravity', 'model': 'gemini-4-hydrogen', 'effort': 'high'},
+            {'provider': 'antigravity', 'model': 'gemini-4-neon', 'effort': 'high'},
+            'strict',
+            group_qa_model={'provider': 'antigravity', 'model': 'gemini-4-hydrogen', 'effort': 'low'},
+        )
+
+        # 2. Colleague asks in group -> creates F-xxxxxx followup
+        self.drop_msg('col_q1', '轻武器对峙起停步动作叫什么名字@大肥鱼', sender='U_FIXTURE_0006', chat=room_id, chattype='group')
+        work.reconcile(self.root)
+        with work.db(self.root) as c:
+            frow = c.execute('SELECT id FROM colleague_followups').fetchone()
+        fcode = 'F-' + frow['id'][-6:].upper()
+        push_card = f'【群友提问待处理 · {fcode}】\n来源群：AI测试群\n问题：轻武器对峙起停步动作叫什么名字@大肥鱼'
+
+        # 3. Owner quotes push card and simply writes "agent处理" -> auto cross_group_draft + group_qa_fast model + concise prompt!
+        self.drop_msg('owner_agent_q', 'agent处理', sender=CLI_OWNER, chat=CLI_OWNER, chattype='single', quotes=[push_card])
+        # 4. Owner quotes push card and opts out of group send ("别发群，只回私聊") -> stays private, still uses group_qa_fast
+        self.drop_msg('owner_priv_only', '别发群，只回私聊查一下', sender=CLI_OWNER, chat=CLI_OWNER, chattype='single', quotes=[push_card])
+        # 5. Owner ordinary personal task on private_bot -> uses entry_model (high), NOT group_qa_model
+        self.drop_msg('owner_personal', '帮我深入分析一下攀爬状态机架构', sender=CLI_OWNER, chat=CLI_OWNER, chattype='single', bot_channel='private_bot')
+        # 6. Owner explicit model in group -> overrides group_qa_model
+        self.drop_msg('owner_grp_explicit', '@大肥鱼 【模型：neon】 帮我看下这个架构', sender=CLI_OWNER, chat=room_id, chattype='group')
+
+        with patch('wecom_cli.cli_call', side_effect=fake_cli):
+            work.reconcile(self.root)
+
+        qa_cid = work.key('owner_agent_q')
+        priv_only_cid = work.key('owner_priv_only')
+        personal_cid = work.key('owner_personal')
+        explicit_cid = work.key('owner_grp_explicit')
+
+        with work.db(self.root) as c:
+            qa_ctx = json.loads(c.execute('SELECT frozen FROM cases WHERE id=?', (qa_cid,)).fetchone()[0])
+            priv_only_ctx = json.loads(c.execute('SELECT frozen FROM cases WHERE id=?', (priv_only_cid,)).fetchone()[0])
+            personal_ctx = json.loads(c.execute('SELECT frozen FROM cases WHERE id=?', (personal_cid,)).fetchone()[0])
+            explicit_ctx = json.loads(c.execute('SELECT frozen FROM cases WHERE id=?', (explicit_cid,)).fetchone()[0])
+
+        self.assertEqual(qa_ctx['manifest']['return_route'], 'cross_group_draft')
+        self.assertEqual(qa_ctx['manifest']['target_group']['chat_id'], room_id)
+        self.assertTrue(qa_ctx['group_qa'])
+        self.assertEqual(qa_ctx['reasoning_effort'], 'low')
+
+        self.assertEqual(priv_only_ctx['manifest']['return_route'], 'original')
+        self.assertNotIn('target_group', priv_only_ctx['manifest'])
+        self.assertTrue(priv_only_ctx['group_qa'])
+        self.assertEqual(priv_only_ctx['reasoning_effort'], 'low')
+
+        self.assertFalse(personal_ctx['group_qa'])
+        self.assertEqual(personal_ctx['reasoning_effort'], 'high')
+
+        self.assertEqual(explicit_ctx['model'], 'gemini-4-neon')
+
+        with t3_dispatch.db(self.root) as conn:
+            qa_job = conn.execute('SELECT * FROM t3_jobs WHERE msgid=?', (qa_cid,)).fetchone()
+            personal_job = conn.execute('SELECT * FROM t3_jobs WHERE msgid=?', (personal_cid,)).fetchone()
+            explicit_job = conn.execute('SELECT * FROM t3_jobs WHERE msgid=?', (explicit_cid,)).fetchone()
+
+        self.assertEqual(qa_job['route_kind'], 'group_qa_fast')
+        self.assertEqual(qa_job['requested_effort'], 'low')
+        self.assertEqual(json.loads(qa_job['requested_options_json']), {'thought_level': 'low'})
+        self.assertEqual(personal_job['route_kind'], 'triage_hydrogen')
+        self.assertEqual(personal_job['requested_effort'], 'high')
+        self.assertEqual(explicit_job['requested_model'], 'gemini-4-neon')
+
+        # Verify actual launch prompt uses build_group_qa_prompt with concise/fast constraints
+        captured = {}
+
+        def fake_start(root, project_id, provider, model, title, prompt, **kw):
+            captured.update(provider=provider, model=model, title=title, prompt=prompt, options=kw.get('options'))
+            return {
+                'exit_code': 0, 'thread_id': 't3-qa-fast-1', 'run_id': 'r1', 'status': 'completed',
+                'waiting_for_answer': False, 'error': None,
+                'reply': f'{ambiguity_gate.JSON_START}{{"action":"COMPLETED","reason":"ok","final_answer":"当前版本轻武器对峙没有单独起停步，直接走 Idle <-> Cycle。"}}{ambiguity_gate.JSON_END}',
+            }
+
+        with t3_dispatch.db(self.root) as conn:
+            conn.execute("UPDATE t3_jobs SET state='launching', lease='l_qa_fast' WHERE msgid=?", (qa_cid,))
+        with patch.object(t3_client, 'start_thread', side_effect=fake_start), \
+             patch.object(t3_client, 'show_thread', return_value={'thread': {'link': 't3-thread://env/t3-qa-fast-1'}}):
+            self.assertTrue(t3_dispatch.run_job(self.root, qa_cid, lease='l_qa_fast'))
+
+        self.assertEqual(captured['model'], 'gemini-4-hydrogen')
+        self.assertEqual(captured['options'], {'thought_level': 'low'})
+        self.assertIn('快答精简模式', captured['prompt'])
+        self.assertIn('禁止写长篇八股文', captured['prompt'])
+        self.assertIn('200~300 字', captured['prompt'])
 
 
 if __name__ == '__main__':

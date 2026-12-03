@@ -147,12 +147,20 @@ def local_file_uri(value):
             and not u.query and not contains_credentials(decoded))
 
 
+MENTION_ALL = re.compile(r'[@＠](?:所有人|全体成员|all)(?=$|[\s\u2005\u200b，,。！!？?：:【])', re.I)
+MENTION_BOT = re.compile(r'[@＠]大肥鱼(?=$|[\s\u2005\u200b，,。！!？?：:【])')
+
+
 def addressed_to_bot(row):
     direct=row.get('direct')
     if direct is None:
         direct='\n'.join(p['text'] for p in row.get('parts',[]) if not p.get('quoted')
                          and p.get('type') in ('text','voice_transcript') and isinstance(p.get('text'),str))
-    return isinstance(direct,str) and re.search(r'[@＠]大肥鱼(?=$|[\s\u200b，,。！!？?：:【])',direct) is not None
+    if not isinstance(direct,str):
+        return False
+    if MENTION_ALL.search(direct):
+        return False
+    return MENTION_BOT.search(direct) is not None
 
 def target_group(row):
     return row.get('chattype') == 'group' and row.get('chatid') == CHAT

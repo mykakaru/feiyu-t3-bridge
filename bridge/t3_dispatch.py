@@ -48,6 +48,15 @@ ACTIVE_SQL = "('launching','starting','running')"
 HEAVY_SLOTS = ('regular', 'heavy')
 LIGHT_SLOTS = ('light', 'office')
 ESCALATED_ROUTES = ('escalated_neon', 'escalated_light')
+TRIAGE_ROUTES = ('triage_hydrogen', 'group_qa_fast')
+
+
+def _spec_options(spec):
+    opts = dict((spec or {}).get('options') or {})
+    tier = (spec or {}).get('service_tier')
+    if tier and 'serviceTier' not in opts:
+        opts['serviceTier'] = tier
+    return opts
 
 
 def slot_limits(cfg):
@@ -324,12 +333,18 @@ def enqueue_business(root, row):
         pass
     prefs = settings.read(root)
     explicit = context.get('explicit_model')
-    spec = explicit or prefs['entry_model']
-    req_provider, req_model, req_effort = spec['provider'], spec['model'], spec.get('effort')
-    route_kind = 'triage_hydrogen'
+    is_group_qa = bool(context.get('group_qa')) or ambiguity_gate.is_group_qa_manifest(context.get('manifest'))
     if explicit:
+        spec = explicit
         route_kind = 'explicit_direct' if explicit.get('matches_defaults') else 'explicit_passthrough'
-    req_options = spec.get('options') or {}
+    elif is_group_qa:
+        spec = prefs['group_qa_model']
+        route_kind = 'group_qa_fast'
+    else:
+        spec = prefs['entry_model']
+        route_kind = 'triage_hydrogen'
+    req_provider, req_model, req_effort = spec['provider'], spec['model'], spec.get('effort')
+    req_options = _spec_options(spec)
     try:
         req_options = t3_client.resolve_model_options(root, req_provider, req_model, req_effort, req_options)
     except ValueError:
@@ -723,8 +738,10 @@ def _default_launch(root, job, context, provider, model, *, lightweight):
     effort = job['requested_effort']
     base_options = stored_options
     if (provider, model) != (job['requested_provider'], job['requested_model']):
-        spec = explicit or settings.read(root)['entry_model']
-        effort, base_options = spec.get('effort'), spec.get('options')
+        prefs_now = settings.read(root)
+        default_spec = prefs_now['group_qa_model'] if job['route_kind'] == 'group_qa_fast' else prefs_now['entry_model']
+        spec = explicit or default_spec
+        effort, base_options = spec.get('effort'), _spec_options(spec)
     elif job['route_kind'] in ESCALATED_ROUTES and effort == 'xhigh' and not stored_options:
         # Older workers queued escalations without options. Apply the new
         # default to a pending Neon launch when it is still the configured default.
@@ -1207,7 +1224,7 @@ def run_job(root, msgid, lease=None):
                 ).fetchone()
             answer_text = crow['answer_text'] if crow else ''
             _refresh_manifest_clarifications(root, msgid, context, work)
-            allow_escalate = job['route_kind'] == 'triage_hydrogen'
+            allow_escalate = job['route_kind'] in TRIAGE_ROUTES
             prompt = ambiguity_gate.build_clarification_resume_prompt(
                 work, context, job['clarification_qid'], answer_text,
                 explicit_passthrough=explicit_passthrough, allow_escalate=allow_escalate,
@@ -1237,7 +1254,7 @@ def run_job(root, msgid, lease=None):
                 _ack_controls(root, msgid, applied_ids, action='append')
                 return _handle_outcome(
                     root, msgid, lease, job, context, work, res,
-                    allow_escalate=(job['route_kind'] == 'triage_hydrogen'),
+                    allow_escalate=(job['route_kind'] in TRIAGE_ROUTES),
                     explicit_passthrough=explicit_passthrough,
                     post_append_cids=applied_ids,
                     stop_mailbox=stop_mailbox,
@@ -1255,6 +1272,12 @@ def run_job(root, msgid, lease=None):
             prompt = ambiguity_gate.build_explicit_passthrough_prompt(work, context, explicit, strict=strict)
             title = _title_for(context, prefix=f'肥鱼直达 {explicit["model"]}')
             allow_escalate = False
+        elif job['route_kind'] == 'group_qa_fast':
+            qa_spec = prefs['group_qa_model']
+            provider, model = qa_spec['provider'], qa_spec['model']
+            prompt = ambiguity_gate.build_group_qa_prompt(work, context, qa_spec, prefs['escalation_model'], strict=strict)
+            title = _title_for(context, prefix='肥鱼快答')
+            allow_escalate = True
         else:
             entry = prefs['entry_model']
             provider, model = entry['provider'], entry['model']
@@ -1321,7 +1344,7 @@ def _recover_after_timeout(root, msgid, lease, context, work, exc, turn_started_
         return True
 
     # 2. Fallback: recover from TimeoutExpired stdout JSON or a freshly written t3-response.json from this turn.
-    allow_escalate = fresh_job['route_kind'] == 'triage_hydrogen'
+    allow_escalate = fresh_job['route_kind'] in TRIAGE_ROUTES
     recovered_res = t3_client._recover_timeout_stdout(exc, fallback_thread_id=fresh_job['t3_thread_id'])
     if recovered_res is None and work and (work / 't3-response.json').is_file():
         resp_path = work / 't3-response.json'
@@ -1401,7 +1424,7 @@ def _recover_from_live_t3(root, job, *, stop_mailbox=None):
         log(root, job['msgid'], 't3_recovered_waiting_for_answer', f'thread={tid}')
         _handle_outcome(
             root, job['msgid'], job['lease'] or '', job, context, work, res,
-            allow_escalate=(job['route_kind'] == 'triage_hydrogen'),
+            allow_escalate=(job['route_kind'] in TRIAGE_ROUTES),
             explicit_passthrough=None,
             stop_mailbox=stop_mailbox,
         )
@@ -1469,7 +1492,7 @@ def _recover_from_live_t3(root, job, *, stop_mailbox=None):
         context,
         work,
         res,
-        allow_escalate=(job['route_kind'] == 'triage_hydrogen'),
+        allow_escalate=(job['route_kind'] in TRIAGE_ROUTES),
         explicit_passthrough=None,
         stop_mailbox=stop_mailbox,
         defer_relay_wait=stop_mailbox is None,

@@ -7,16 +7,18 @@ from pathlib import Path
 import re
 import tempfile
 
-EFFORTS = {'low', 'medium', 'high', 'xhigh', 'max', 'ultra'}
+EFFORTS = {'none', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'}
 SERVICE_TIERS = {'default', 'priority', 'ultrafast'}
-MODEL_ID = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}')
+MODEL_ID = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9._/-]{0,119}')
 PROVIDER_ID = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9._-]{0,39}')
 
 DEFAULT_ENTRY = {'provider': 'antigravity', 'model': 'gemini-4-hydrogen', 'effort': 'high'}
+DEFAULT_GROUP_QA = {'provider': 'antigravity', 'model': 'gemini-4-hydrogen', 'effort': 'low'}
 DEFAULT_ESCALATION = {'provider': 'antigravity', 'model': 'gemini-4-neon', 'effort': 'high'}
 
 DEFAULT = {
     'entry_model': dict(DEFAULT_ENTRY),
+    'group_qa_model': dict(DEFAULT_GROUP_QA),
     'escalation_model': dict(DEFAULT_ESCALATION),
     'clarification_mode': 'strict',
     # Legacy compatibility fields retained as read-only nulls
@@ -39,7 +41,13 @@ def model_spec(value, *, allow_none=False):
         raise ValueError('invalid model identifier')
     provider = value.get('provider')
     if provider is None:
-        provider = 'antigravity' if model.lower().startswith(('gemini', 'claude')) else 'codex'
+        low = model.lower()
+        if '/' in low:
+            provider = 'opencode'
+        elif low.startswith(('gemini', 'claude')):
+            provider = 'antigravity'
+        else:
+            provider = 'codex'
     if not isinstance(provider, str) or not PROVIDER_ID.fullmatch(provider):
         raise ValueError('invalid provider identifier')
     effort = value.get('effort', value.get('reasoning_effort'))
@@ -73,6 +81,7 @@ def read(root):
     result = {
         **DEFAULT,
         'entry_model': dict(DEFAULT_ENTRY),
+        'group_qa_model': dict(DEFAULT_GROUP_QA),
         'escalation_model': dict(DEFAULT_ESCALATION),
     }
     cfg_path = root / 't3-bridge-config.json'
@@ -82,6 +91,8 @@ def read(root):
             if isinstance(cfg, dict):
                 if 'entry_model' in cfg:
                     result['entry_model'] = model_spec(cfg['entry_model'])
+                if 'group_qa_model' in cfg:
+                    result['group_qa_model'] = model_spec(cfg['group_qa_model'])
                 if 'escalation_model' in cfg:
                     result['escalation_model'] = model_spec(cfg['escalation_model'])
                 if cfg.get('clarification_mode') in ('strict', 'standard'):
@@ -95,6 +106,8 @@ def read(root):
             if isinstance(data, dict):
                 if 'entry_model' in data and not cfg_path.is_file():
                     result['entry_model'] = model_spec(data['entry_model'])
+                if 'group_qa_model' in data and not cfg_path.is_file():
+                    result['group_qa_model'] = model_spec(data['group_qa_model'])
                 if 'escalation_model' in data and not cfg_path.is_file():
                     result['escalation_model'] = model_spec(data['escalation_model'])
                 if 'clarification_mode' in data and data['clarification_mode'] in ('strict', 'standard') and not cfg_path.is_file():
@@ -119,10 +132,11 @@ def _atomic_write_json(path, payload):
         temp.unlink(missing_ok=True)
 
 
-def write_t3_preferences(root, entry_model, escalation_model, clarification_mode='strict'):
+def write_t3_preferences(root, entry_model, escalation_model, clarification_mode='strict', *, group_qa_model=None):
     root = Path(root)
     entry = model_spec(entry_model)
     escalation = model_spec(escalation_model)
+    group_qa = model_spec(group_qa_model) if group_qa_model is not None else None
     if clarification_mode not in ('strict', 'standard'):
         raise ValueError('invalid clarification mode')
     path = root / 't3-bridge-config.json'
@@ -141,6 +155,8 @@ def write_t3_preferences(root, entry_model, escalation_model, clarification_mode
             escalation_model=escalation,
             clarification_mode=clarification_mode,
         )
+        if group_qa is not None:
+            existing['group_qa_model'] = group_qa
         _atomic_write_json(path, existing)
     return read(root)
 
@@ -165,11 +181,12 @@ def write(root, personal, group=None):
     return value
 
 
-def choose(root, row, owner_verified, explicit_owner_choice=None):
+def choose(root, row, owner_verified, explicit_owner_choice=None, *, group_qa=False):
     if explicit_owner_choice is not None:
         if not owner_verified:
             raise ValueError('only owner may override dispatch preference')
         return dict(explicit_owner_choice)
     if not owner_verified:
         return None
-    return dict(read(root)['entry_model'])
+    prefs = read(root)
+    return dict(prefs['group_qa_model'] if group_qa else prefs['entry_model'])

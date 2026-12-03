@@ -25,7 +25,7 @@
 调度引擎由 `bridge_daemon.py`、`business_queue.py` 与 `t3_dispatch.py` 协同驱动：
 
 1. **统一轻槽入口（默认 `light_slots=8`）**
-   - 所有新事项先进入 `queued`，由轻量入口模型（`entry_model`）执行清晰度审计与复杂度判定。
+   - 所有新事项先进入 `queued`，由轻量入口模型（`entry_model`）执行清晰度审计与复杂度判定；群内提问与群友问答代查可单独路由至 `group_qa_model`（如低推理快模型）并自动注入精简快答规范；群消息含 `@所有人` / `@全体成员` / `@all` 时自动静默不触发。
    - 纯问答、资料检索、轻文档整理或简单工具排查留在轻槽快速完结；需要高阶模型但仍属轻任务时，可返回 `ESCALATE` + `workload_tier=light` 沿用轻槽。
 2. **重槽接力（默认 `regular_slots=4`）**
    - 涉及主工程代码/资产修改、多 Agent 协同、批量处理或复杂视频流程时，返回 `ESCALATE` + `workload_tier=heavy`（省略分级默认按重任务处理）。
@@ -66,6 +66,7 @@ python bridge/private_bot_control.py ask --thread-id <T3_THREAD_ID> --text-file 
 
 - 系统自动为同一 `threadId` 分配或复用短会话码 `A-XXXX`，在消息末尾追加固定回接尾标（超长截断时仍保留），并写入 `business.sqlite3`（`agent_outbound_asks`）。
 - 主人在私聊中直接**引用**该消息回复，或在正文中带 `A-XXXX` / `【回复 A-XXXX】` / `threadId: <id>`，桥接仅校验本人稳定 `userid`，**0 模型调用**直接通过 `t3 thread send` 将回复与被引用摘要回传至原 T3 线程继续执行。
+- **括号引用与目标指派分离**：消息中写在圆括号 `(...)` / `（...）` 内的合法会话码或线程 ID 仅作为只读引用上下文剥离注入，不会被误识别为直转目标；仅未加括号的独立目标 ID 或 `agentid=...` 触发直接转发。
 
 ---
 
@@ -96,7 +97,7 @@ python bridge/private_bot_control.py ask --thread-id <T3_THREAD_ID> --text-file 
 | **Layer 3** | `WecomBridge.cs` | 原生 Windows WinForms 系统托盘与状态面板；持续异常 25s 自动退避恢复；接收 `recovery.request` 实现脱离 Windows Job Object 的安全委托拉起 |
 | **Layer 4** | `health_guard.py` | 配合 Windows 计划任务每 3 分钟静默巡检并兜底拉起所有缺失/僵死组件（含托盘自身） |
 | **升级通道** | `t3_self_heal.py` | 任意核心组件连续重启 `>= 2` 次或异常持续 `>= 180s` 时，绕过 `bridge_daemon` 直启 T3 诊断线程（10 分钟全局冷却、30 分钟同签名冷却、每日 12 次熔断） |
-| **线程/认证守护** | `t3_thread_guard.py` | 全项目 401 OAuth 自动重连续跑、线程失败告警与卡死巡检（可配置冷却、每日上限与豁免线程列表 `stall_watch_exempt_threads`） |
+| **线程/认证守护** | `t3_thread_guard.py` | 全项目 401 OAuth 自动重连续跑、异常/假死先拉起独立恢复 Agent 排查自愈（`thread_recovery_*`）、不可恢复时才经私聊汇总告警并带同线程冷却防连报（`thread_alert_cooldown_seconds`）与豁免列表 `stall_watch_exempt_threads` |
 | **状态/额度/观测** | `status_board.py`<br>`quota_board.py`<br>`t3_context_watch.py` | 零模型私聊交互看板：`【看状态】` 联动 `t3_context_watch` 展示在线线程与上下文高水位风险；`【看额度】` 读取 Gemini 网页端与 Codex 缓存配额 |
 
 ### 无损重载守护进程步骤

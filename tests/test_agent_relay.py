@@ -6,6 +6,7 @@ from pathlib import Path as _Path
 _BRIDGE_DIR = str(_Path(__file__).resolve().parent.parent / 'bridge')
 if _BRIDGE_DIR not in _sys.path:
     _sys.path.insert(0, _BRIDGE_DIR)
+
 import hashlib
 import json
 from pathlib import Path
@@ -377,6 +378,27 @@ class AgentRelayTests(unittest.TestCase):
         self.assertEqual(len(delivered_receipts), 1)
         self.assertEqual(delivered_receipts[0][0], OWNER_WS)
         self.assertIn(f'已转交原 Agent〔{code}〕', delivered_receipts[0][1])
+        self.assertIn(f'会话ID：{tid}', delivered_receipts[0][1])
+
+        # Quoting the forwarded receipt itself continues targeted append, while 【新任务】 opens a new task
+        receipt_body = delivered_receipts[0][1]
+        forwarded_calls.clear()
+        with patch.object(t3_client, 'show_thread', side_effect=fake_show), \
+             patch.object(t3_client, 'send_message', side_effect=fake_t3_send):
+            self.drop_msg('m_quote_receipt_follow', '再补一条：顺便检查根骨骼高度', quotes=[receipt_body], bot_channel='private_bot')
+            work.reconcile(self.root)
+        self.assertEqual(len(forwarded_calls), 1)
+        self.assertEqual(forwarded_calls[0]['thread_id'], tid)
+        self.assertIn('顺便检查根骨骼高度', forwarded_calls[0]['message'])
+
+        with patch.object(t3_client, 'show_thread') as mock_show, \
+             patch.object(t3_client, 'send_message') as mock_send:
+            self.drop_msg('m_quote_receipt_new', '【新任务】把刚才那个结果整理成一页总结', quotes=[receipt_body], bot_channel='private_bot')
+            work.reconcile(self.root)
+            mock_show.assert_not_called()
+            mock_send.assert_not_called()
+        with t3_dispatch.db(self.root) as tc:
+            self.assertEqual(tc.execute('SELECT COUNT(*) FROM t3_jobs').fetchone()[0], 1)
 
     def test_direct_session_code_and_thread_id_reply_routing(self):
         tid = 'mcp:11111111-2222-3333-4444-555555555555'
@@ -642,6 +664,81 @@ class AgentRelayTests(unittest.TestCase):
         self.assertIn('经大肥鱼自动转交', forwarded[0][1])
         self.assertEqual(forwarded[1][0], tid)
         self.assertIn('按这个继续', forwarded[1][1])
+
+    def test_bracketed_agent_refs_open_new_task_or_route_only_to_unbracketed_target(self):
+        import ambiguity_gate
+
+        tid_a = 'mcp:aaaa1111-1111-4111-8111-111111111111'
+        tid_b = 'mcp:bbbb2222-2222-4222-8222-222222222222'
+        tid_c = '9ac1dccd-e93f-41a4-8ceb-8927428b57d2'
+        tid_d = 'mcp:dddd4444-4444-4444-8444-444444444444'
+
+        reg_a = agent_relay.register_ask(self.root, thread_id=tid_a, body='条件上下文A', chatid=OWNER_WS, title='任务A', req_id='req_a')
+        reg_b = agent_relay.register_ask(self.root, thread_id=tid_b, body='推送上下文B', chatid=OWNER_WS, title='任务B', req_id='req_b')
+        reg_d = agent_relay.register_ask(self.root, thread_id=tid_d, body='执行者D', chatid=OWNER_WS, title='任务D', req_id='req_d')
+        code_a, code_b, code_d = reg_a['session_code'], reg_b['session_code'], reg_d['session_code']
+
+        # 1. Only bracketed references (no D) -> MUST open a new task and inject reference guidance
+        msg_new = f'去看看（{code_a}）和({tid_c})，帮我总结下一步方案'
+        self.drop_msg('m_bracket_new', msg_new)
+        with patch.object(t3_client, 'show_thread') as mock_show, \
+             patch.object(t3_client, 'send_message') as mock_send:
+            work.reconcile(self.root)
+            mock_show.assert_not_called()
+            mock_send.assert_not_called()
+
+        with t3_dispatch.db(self.root) as tc:
+            jobs = tc.execute('SELECT msgid, context_json FROM t3_jobs ORDER BY created').fetchall()
+        self.assertEqual(len(jobs), 1)
+        ctx = json.loads(jobs[0]['context_json'])
+        refs = ctx['manifest'].get('referenced_agents') or []
+        self.assertEqual([r['ref'] for r in refs], [code_a, tid_c])
+        self.assertEqual(refs[0]['thread_id'], tid_a)
+        prompt = ambiguity_gate.build_triage_prompt(self.root, ctx, FAKE_CATALOG['models'][1])
+        self.assertIn('【括号内引用的参考 Agent 会话（非当前执行目标）】', prompt)
+        self.assertIn(tid_a, prompt)
+        self.assertIn('t3_thread_read', prompt)
+
+        # 2. Multiple bracketed refs + explicit agentid=D -> routes ONLY to D, keeps full text + ref guide
+        msg_assign = (
+            f'你去（{code_a}）里找条件，推给（{code_b}），顺便把结果告知（{tid_c}），'
+            f'但最后要在D做 agentid＝{code_d}'
+        )
+        # 3. Multiple bracketed refs + bare thrown short code D
+        msg_bare_code = f'参考（{code_a}）和({code_b})，最终交给 {code_d} 处理'
+        # 4. Bracketed refs + bare thrown UUID (no agentid= prefix)
+        tid_uuid_d = 'f1234567-89ab-4def-8123-456789abcdef'
+        msg_bare_uuid = f'去看看（{code_a}），最后在 {tid_uuid_d} 做'
+
+        self.drop_msg('m_assign_d', msg_assign)
+        self.drop_msg('m_bare_d', msg_bare_code)
+        self.drop_msg('m_uuid_d', msg_bare_uuid)
+
+        forwarded = []
+        with patch.object(t3_client, 'show_thread', side_effect=lambda r, t, **kw: {'thread': {'threadId': t, 'archived': False, 'status': 'idle'}}), \
+             patch.object(t3_client, 'send_message', side_effect=lambda r, t, m, **kw: (forwarded.append((t, m)), {'exit_code': 0, 'thread_id': t, 'run_id': 'r_d'})[1]):
+            work.reconcile(self.root)
+
+        self.assertEqual(len(forwarded), 3)
+        self.assertEqual(forwarded[0][0], tid_d)
+        self.assertIn(f'推给（{code_b}）', forwarded[0][1])
+        self.assertIn(tid_a, forwarded[0][1])
+        self.assertIn(tid_b, forwarded[0][1])
+        self.assertIn(tid_c, forwarded[0][1])
+        self.assertEqual(forwarded[1][0], tid_d)
+        self.assertEqual(forwarded[2][0], tid_uuid_d)
+        self.assertIn(tid_a, forwarded[2][1])
+
+        # 5. Ordinary Chinese parentheses and URLs inside parens must never be stripped or misread
+        self.drop_msg('m_norm_parens', f'{code_a}（刚才那个，推荐）选方案B')
+        self.drop_msg('m_url_parens', '请看链接(https://example.com/threads/9ac1dccd-e93f-41a4-8ceb-8927428b57d2)总结（第1版）')
+        with work.db(self.root) as c:
+            hit_norm = agent_relay.match_reply(c, self.root, work.summarize(self.root, json.loads((self.root / 'queue' / (hashlib.sha256(b'm_norm_parens').hexdigest() + '.json')).read_text(encoding='utf-8'))))
+            self.assertIsNotNone(hit_norm)
+            self.assertEqual(hit_norm['thread_id'], tid_a)
+            self.assertEqual(agent_relay.extract_bracketed_agent_refs('请看链接(https://example.com/threads/9ac1dccd-e93f-41a4-8ceb-8927428b57d2)总结（第1版）'), [])
+            hit_url = agent_relay.match_reply(c, self.root, work.summarize(self.root, json.loads((self.root / 'queue' / (hashlib.sha256(b'm_url_parens').hexdigest() + '.json')).read_text(encoding='utf-8'))))
+            self.assertIsNone(hit_url)
 
 
 if __name__ == '__main__':

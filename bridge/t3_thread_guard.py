@@ -29,6 +29,9 @@ _BANNER_PREFIX_RE = re.compile(
 )
 _ACTIVE_STATUSES = {'running', 'starting', 'preparing', 'queued'}
 _HEALTHY_STREAK_RESET_SECONDS = 1800.0
+RECOVERY_JSON_START = '<<<RECOVERY_JSON>>>'
+RECOVERY_JSON_END = '<<<END_RECOVERY_JSON>>>'
+RECOVERY_TITLE_PREFIX = '【自动恢复】'
 
 MANUAL_RESUME_PROMPT = (
     '【自动重连续跑】上一轮因 OAuth 凭证过期（401 UNAUTHENTICATED）中断，凭证已刷新。'
@@ -70,6 +73,23 @@ CREATE TABLE IF NOT EXISTS t3_thread_alerts(
     updated TEXT NOT NULL,
     UNIQUE(thread_id, run_id, alert_kind)
 );
+CREATE TABLE IF NOT EXISTS t3_thread_recoveries(
+    id INTEGER PRIMARY KEY,
+    thread_id TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    incident_kind TEXT NOT NULL,
+    project_id TEXT,
+    summary TEXT,
+    recovery_thread_id TEXT,
+    recovery_provider TEXT,
+    recovery_model TEXT,
+    status TEXT NOT NULL,
+    resolution_note TEXT,
+    notified INTEGER NOT NULL DEFAULT 0,
+    created TEXT NOT NULL,
+    updated TEXT NOT NULL,
+    UNIQUE(thread_id, run_id, incident_kind)
+);
 """
 
 
@@ -89,9 +109,9 @@ def _db(root, *, now_ts=None):
     try:
         tables = conn.execute(
             "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN "
-            "('thread_guard_meta','t3_auth_reconnects','t3_thread_alerts')"
+            "('thread_guard_meta','t3_auth_reconnects','t3_thread_alerts','t3_thread_recoveries')"
         ).fetchone()[0]
-        if tables != 3 or not conn.execute(
+        if tables != 4 or not conn.execute(
             "SELECT 1 FROM thread_guard_meta WHERE key='guard_enabled_at'"
         ).fetchone():
             conn.executescript('BEGIN IMMEDIATE;\n' + _SCHEMA)
@@ -162,6 +182,8 @@ def classify_auth_failure(status, error_text='', assistant_text='', error_items=
 
 
 def _is_child_or_archived(meta):
+    tid = str(meta.get('threadId') or meta.get('id') or '')
+    title = str(meta.get('title') or '')
     return bool(
         meta.get('archived')
         or meta.get('archivedAt')
@@ -170,7 +192,23 @@ def _is_child_or_archived(meta):
         or meta.get('delegatedFrom')
         or meta.get('latestRunStopRequested')
         or (meta.get('lineage') or {}).get('parentThreadId')
+        or tid.startswith(('thread:subagent:', 'thread:delegated-task:'))
+        or title.startswith(RECOVERY_TITLE_PREFIX)
     )
+
+
+def _is_recovery_thread(conn, tid):
+    return bool(
+        conn.execute('SELECT 1 FROM t3_thread_recoveries WHERE recovery_thread_id=? LIMIT 1', (tid,)).fetchone()
+    )
+
+
+def _has_active_mcp_creator(root, tid, meta):
+    if str(tid or '').startswith('thread:mcp:') or (
+        meta.get('createdBy') == 'agent' and meta.get('creationSource') == 'mcp'
+    ):
+        return bool(t3_client.inspect_mcp_creator_active(root, tid))
+    return False
 
 
 def _owned_by_feiyu(conn, tid):
@@ -256,7 +294,21 @@ def _send_owner_alert(root, thread_id, body, *, title):
         return False
 
 
+def _recent_owner_alert_at(conn, tid):
+    row = conn.execute(
+        'SELECT updated, created FROM t3_thread_alerts WHERE thread_id=? AND notified=1 ORDER BY id DESC LIMIT 1',
+        (tid,),
+    ).fetchone()
+    if not row:
+        return None
+    return dispatch._parse_iso_epoch(row['updated']) or dispatch._parse_iso_epoch(row['created'])
+
+
 def _record_alert(root, tid, rid, kind, project_id, summary, body, *, title, now_ts=None):
+    cfg = t3_client.load_config(root)
+    alert_cooldown = int(cfg.get('thread_alert_cooldown_seconds', 1800))
+    now = time.time() if now_ts is None else float(now_ts)
+    suppressed = False
     with _db(root, now_ts=now_ts) as conn:
         conn.execute('BEGIN IMMEDIATE')
         exists = conn.execute(
@@ -265,12 +317,18 @@ def _record_alert(root, tid, rid, kind, project_id, summary, body, *, title, now
         ).fetchone()
         if exists:
             return False
+        last_alert = _recent_owner_alert_at(conn, tid)
+        if last_alert is not None and alert_cooldown > 0 and (now - last_alert) < alert_cooldown:
+            suppressed = True
         stamp = _stamp(now_ts)
         conn.execute(
             'INSERT INTO t3_thread_alerts(thread_id,run_id,alert_kind,project_id,summary,notified,created,updated) '
             'VALUES(?,?,?,?,?,0,?,?)',
-            (tid, rid, kind, project_id, summary[:360], stamp, stamp),
+            (tid, rid, kind, project_id, ('[suppressed] ' + summary)[:360] if suppressed else summary[:360], stamp, stamp),
         )
+    if suppressed:
+        dispatch.log(root, '', 'thread_guard_alert_suppressed', f'thread={tid} kind={kind}')
+        return False
     sent = _send_owner_alert(root, tid, body, title=title)
     if sent:
         with _db(root, now_ts=now_ts) as conn:
@@ -279,6 +337,15 @@ def _record_alert(root, tid, rid, kind, project_id, summary, body, *, title, now
                 (_stamp(now_ts), tid, rid, kind),
             )
     return True
+
+
+def _daily_recovery_count(conn, now):
+    day = datetime.fromtimestamp(now, timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    return conn.execute(
+        "SELECT count(*) FROM t3_thread_recoveries WHERE created>=? "
+        "AND status IN ('launching','investigating','recovered','escalated','launch_failed')",
+        (day.isoformat(),),
+    ).fetchone()[0]
 
 
 def _telemetry(root):
@@ -292,8 +359,12 @@ def _telemetry(root):
                 updated=dispatch.stamp(),
                 guard_enabled_at=watermark,
                 daily_reconnects=_daily_reconnect_count(conn, now),
+                daily_recoveries=_daily_recovery_count(conn, now),
                 recent_reconnects=[
                     dict(r) for r in conn.execute('SELECT * FROM t3_auth_reconnects ORDER BY id DESC LIMIT 15')
+                ],
+                recent_recoveries=[
+                    dict(r) for r in conn.execute('SELECT * FROM t3_thread_recoveries ORDER BY id DESC LIMIT 15')
                 ],
                 recent_alerts=[
                     dict(r) for r in conn.execute('SELECT * FROM t3_thread_alerts ORDER BY id DESC LIMIT 15')
@@ -488,6 +559,426 @@ def try_reconnect_feiyu_job(root, job, context, work, res, *, defer_wait=False, 
     }
 
 
+def _choose_recovery_target(root, failing_provider=''):
+    catalog = t3_client.live_catalog(root) or {}
+    providers = catalog.get('providers') or {}
+    models = catalog.get('models') or []
+    candidates = [
+        ('codex', 'gpt-6.2-sol', 'max', 'ultrafast'),
+        ('antigravity', 'gemini-4-neon', 'high', None),
+        ('codex', 'gpt-6.2-astra', 'max', 'priority'),
+        ('opencode', 'openai/gpt-6.2-sol', None, None),
+    ]
+    fail_p = str(failing_provider or '').lower()
+    ordered = sorted(
+        candidates,
+        key=lambda c: (1 if fail_p and c[0] == fail_p else 0),
+    )
+    for provider, model, effort, tier in ordered:
+        pool = quota_relay.pool_for_model(provider, model)
+        if pool != 'other' and quota_relay.is_pool_exhausted(root, pool):
+            continue
+        if providers and not providers.get(provider, {}).get('enabled'):
+            continue
+        entry = next((e for e in models if e.get('provider') == provider and e.get('id') == model), None)
+        if models and entry is None:
+            continue
+        options = {}
+        if entry:
+            key = entry.get('option_id')
+            if key and effort and effort in entry.get('efforts', []):
+                options[key] = effort
+            if tier and tier in entry.get('service_tiers', []):
+                options['serviceTier'] = tier
+        elif provider == 'codex':
+            if effort:
+                options['reasoningEffort'] = effort
+            if tier:
+                options['serviceTier'] = tier
+        elif provider == 'antigravity' and effort:
+            options['thought_level'] = effort
+        return dict(provider=provider, model=model, effort=effort, options=options)
+    return None
+
+
+def parse_recovery_verdict(text):
+    raw = str(text or '')
+    match = re.search(
+        re.escape(RECOVERY_JSON_START) + r'\s*(\{.*?\})\s*' + re.escape(RECOVERY_JSON_END),
+        raw,
+        re.S,
+    )
+    if not match:
+        return None
+    try:
+        data = json.loads(match.group(1))
+    except ValueError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    outcome = str(data.get('outcome') or '').strip().lower()
+    if outcome not in ('recovered', 'escalate'):
+        return None
+    return {
+        'outcome': outcome,
+        'root_cause': str(data.get('root_cause') or '').strip()[:300],
+        'actions_taken': str(data.get('actions_taken') or '').strip()[:300],
+        'needs_owner': str(data.get('needs_owner') or '').strip()[:300],
+    }
+
+
+def build_recovery_prompt(root, project, actual, rt, rid, kind, summary):
+    tid = actual.get('threadId') or actual.get('id') or ''
+    title = (actual.get('title') or tid)[:80]
+    proj_title = project.get('title') or project['project_id']
+    provider = rt.get('run_provider') or actual.get('providerInstanceId') or ''
+    model = rt.get('run_model') or actual.get('model') or ''
+    subagents = json.dumps(rt.get('subagents') or [], ensure_ascii=False)[:1200]
+    err_items = json.dumps(rt.get('error_items') or [], ensure_ascii=False)[:1200]
+    lines = [
+        f'# 【自动中断/卡死恢复排查】线程《{title}》',
+        '',
+        '你是 T3 后台自动恢复 Agent。某个活跃线程刚刚发生中断或长时间卡死；在打扰主人之前，请先查明原因并尝试安全恢复。',
+        '',
+        '## 目标线程信息',
+        f'- 项目：`{proj_title}` (`{project["project_id"]}`)',
+        f'- 目标线程 ID：`{tid}`',
+        f'- 异常 Run ID：`{rid}`',
+        f'- 异常类型：`{kind}` (`failure` / `stall` / `auth_failed`)',
+        f'- 当前配置：`{provider}` / `{model}`',
+        f'- 摘要/错误：`{summary}`',
+        f'- 最近活跃时间：turn_item=`{rt.get("last_turn_item_at")}` | subagent=`{rt.get("subagent_last_activity_at")}`',
+        f'- Error Items：`{err_items}`',
+        f'- Subagents：`{subagents}`',
+        '',
+        '## 排查与恢复步骤',
+        f'1. 调用 `t3_thread_read(threadId="{tid}", view="activity")` 查看最近几轮对话、工具调用、子线程与报错详情；如原线程还在等待子任务，可一并检查对应子线程或本机相关进程。',
+        '2. **判断原因并尝试安全恢复**：',
+        '   - **模型/通道配置错误**（如误用了 `opencode/big-pickle`、`opencode/*-free` 报 `Free usage limit reached`，或某供应商报地区/额度/model_not_found）：调用 `orchestrator_capabilities` 确认可用模型，再用 `t3_thread_configure` 将目标线程切换到可用模型（注意：**绝不要**切给 `opencode/*` 免费模型；若要用 OpenCode Pro Credits 请明确指定 `openai/gpt-6.2-sol` / `openai/gpt-6.2-astra` / `openai/gpt-5.4-mini`，或切回 `codex:gpt-6.2-sol` / `antigravity:gemini-4-neon`），随后用 `t3_thread_send` 发送续跑指令。',
+        '   - **瞬时流断/工具偶发报错/401 恢复**：检查无残留死锁后，通过 `t3_thread_send` 给出简短断点续跑指令重试一轮。',
+        '   - **运行中假死 (`stall`)**：确认是仍在健康跑长耗时编译/烘焙，还是子进程/唤醒丢失卡住。若健康运行中，无需打断，直接判定 `recovered` 并说明；若确已卡死，可先 `t3_thread_interrupt` 再发 `t3_thread_send` 恢复。',
+        '   - **必须人工介入 / 无法自愈**：例如需要主人提供决策/审批/浏览器验证码、反复切换或重试仍立刻报错、或存在需要人工确认的破坏性风险。',
+        '3. **核实结果**：若执行了 `t3_thread_send`，等 8~15 秒后调用 `t3_thread_read` 核对目标线程确实已经跑出新 Run 且没有立刻再次失败。',
+        '4. **严格禁令**：**不要**自己调用 `private_bot_control.py`、`bridge_control.py` 或 `wecom-cli` 给主人发企微消息！由 `t3_thread_guard` 统一控制去重、冷却与带原线程路由的告警投递。',
+        '',
+        '## 必须输出的结尾结论块（严格保留定界符）',
+        RECOVERY_JSON_START,
+        '{"outcome":"recovered 或 escalate","root_cause":"一句话说清根因","actions_taken":"你实际做了什么恢复及核对结果","needs_owner":"若 escalate 写清需要主人做什么，recovered 留空"}',
+        RECOVERY_JSON_END,
+    ]
+    return '\n'.join(lines)
+
+
+def _active_recovery_count(conn, now, timeout_sec):
+    rows = conn.execute(
+        "SELECT created, updated FROM t3_thread_recoveries WHERE status IN ('launching','investigating')"
+    ).fetchall()
+    count = 0
+    for r in rows:
+        ts = dispatch._parse_iso_epoch(r['updated']) or dispatch._parse_iso_epoch(r['created']) or 0.0
+        if (now - ts) < timeout_sec:
+            count += 1
+    return count
+
+
+def _thread_has_active_recovery(conn, tid, now, timeout_sec):
+    rows = conn.execute(
+        "SELECT created, updated FROM t3_thread_recoveries "
+        "WHERE thread_id=? AND status IN ('launching','investigating')",
+        (tid,),
+    ).fetchall()
+    for r in rows:
+        ts = dispatch._parse_iso_epoch(r['updated']) or dispatch._parse_iso_epoch(r['created']) or 0.0
+        if (now - ts) < timeout_sec:
+            return True
+    return False
+
+
+def _recent_recovery_streak(conn, tid, rt, now):
+    rows = conn.execute(
+        "SELECT created, updated, status FROM t3_thread_recoveries "
+        "WHERE thread_id=? AND status IN ('launching','investigating','recovered','escalated') "
+        "ORDER BY id DESC LIMIT 10",
+        (tid,),
+    ).fetchall()
+    if not rows:
+        return 0, None
+    last_ts = dispatch._parse_iso_epoch(rows[0]['created']) or dispatch._parse_iso_epoch(rows[0]['updated'])
+    last_completed_ts = dispatch._parse_iso_epoch(rt.get('last_completed_at')) or 0.0
+    streak = 0
+    for row in rows:
+        ts = dispatch._parse_iso_epoch(row['created']) or 0.0
+        if last_completed_ts and ts <= last_completed_ts:
+            break
+        if (now - ts) > 86400:
+            break
+        streak += 1
+    return streak, last_ts
+
+
+def _format_escalated_alert(proj_title, title, kind, summary, verdict=None, fallback_note=''):
+    v = verdict or {}
+    root_cause = v.get('root_cause') or summary
+    actions = v.get('actions_taken') or fallback_note
+    needs = v.get('needs_owner') or '请排查后回复本条指令继续该线程。'
+    header = '疑似卡死且自动恢复未解决' if kind == 'stall' else '任务异常中断且自动恢复未解决'
+    lines = [
+        f'项目「{proj_title}」线程《{title}》{header}。',
+        f'根因：{root_cause}',
+    ]
+    if actions:
+        lines.append(f'已尝试：{actions}')
+    lines.append(f'需处理：{needs}')
+    lines.append('引用本条回复即可直接向原线程续跑或调整。')
+    return '\n'.join(lines)
+
+
+def _poll_active_recoveries(root, cfg, now_ts):
+    timeout_sec = int(cfg.get('thread_recovery_timeout_seconds', 600))
+    alert_on = bool(cfg.get('thread_failure_alert_enabled', True))
+    with _db(root, now_ts=now_ts) as conn:
+        pending = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM t3_thread_recoveries WHERE status IN ('launching','investigating') ORDER BY id ASC"
+            ).fetchall()
+        ]
+    if not pending:
+        return
+
+    projects_by_id = {p['project_id']: p for p in t3_client.list_active_projects(root)}
+    for row in pending:
+        rec_tid = row.get('recovery_thread_id')
+        orig_tid = row['thread_id']
+        orig_rid = row['run_id']
+        kind = row['incident_kind']
+        proj_id = row.get('project_id') or ''
+        proj_title = (projects_by_id.get(proj_id) or {}).get('title') or proj_id
+        created_ts = dispatch._parse_iso_epoch(row['created']) or now_ts
+        elapsed = max(0.0, now_ts - created_ts)
+        alert_kind = 'stall' if kind == 'stall' else ('auth_failed' if kind == 'auth_failed' else 'failure')
+
+        if not rec_tid:
+            if elapsed < 60.0:
+                continue
+            verdict = None
+            outcome = 'escalate'
+            note = '恢复线程未返回 thread_id'
+        else:
+            try:
+                rec_info = t3_client.show_thread(root, rec_tid, messages=8)
+            except Exception as exc:
+                if elapsed < timeout_sec:
+                    continue
+                rec_info = {}
+                note = f'读取恢复线程失败：{type(exc).__name__}'
+            rec_thread = rec_info.get('thread') or {}
+            rec_status = str(rec_thread.get('status') or '').lower()
+            if rec_status in _ACTIVE_STATUSES | {'waiting'} or rec_thread.get('activeRunId'):
+                if elapsed < timeout_sec:
+                    continue
+                verdict = None
+                outcome = 'escalate'
+                note = f'自动恢复线程超时（>{int(timeout_sec)}s）'
+            elif rec_status in ('failed', 'error', 'cancelled', 'interrupted'):
+                verdict = None
+                outcome = 'escalate'
+                note = f'自动恢复线程自身异常（{rec_status}）：{str(rec_thread.get("lastError") or "")[:160]}'
+            elif rec_status in ('completed', 'idle'):
+                msgs = rec_info.get('messages') or []
+                reply = '\n'.join(
+                    str(m.get('text') or '')
+                    for m in msgs
+                    if m.get('role') == 'assistant' and m.get('text')
+                )[-4000:]
+                verdict = parse_recovery_verdict(reply)
+                orig_actual = {}
+                try:
+                    orig_actual = (t3_client.show_thread(root, orig_tid, messages=1) or {}).get('thread') or {}
+                except Exception:
+                    orig_actual = {}
+                orig_status = str(orig_actual.get('status') or '').lower()
+                orig_latest_rid = orig_actual.get('latestRunId') or ''
+                if verdict:
+                    if verdict['outcome'] == 'recovered':
+                        still_dead = (
+                            kind != 'stall'
+                            and orig_latest_rid == orig_rid
+                            and orig_status in ('failed', 'error')
+                        )
+                        if still_dead:
+                            outcome = 'escalate'
+                            note = '恢复 Agent 报告已恢复，但原线程仍处于失败状态'
+                        else:
+                            outcome = 'recovered'
+                            note = verdict.get('actions_taken') or verdict.get('root_cause') or 'recovered'
+                    else:
+                        outcome = 'escalate'
+                        note = verdict.get('actions_taken') or 'escalated'
+                else:
+                    if orig_latest_rid and orig_latest_rid != orig_rid and orig_status in (*_ACTIVE_STATUSES, 'completed', 'idle'):
+                        outcome = 'recovered'
+                        note = '原线程已推进至新 run'
+                    else:
+                        outcome = 'escalate'
+                        note = '恢复线程未输出结构化恢复结论'
+            else:
+                if elapsed < timeout_sec:
+                    continue
+                verdict = None
+                outcome = 'escalate'
+                note = f'恢复线程状态异常（{rec_status or "unknown"}）'
+
+        orig_title = orig_tid
+        try:
+            th_obj = (t3_client.show_thread(root, orig_tid, messages=1) or {}).get('thread') or {}
+            orig_title = (th_obj.get('title') or orig_tid)[:60]
+        except Exception:
+            pass
+
+        if outcome == 'recovered':
+            with _db(root, now_ts=now_ts) as conn:
+                conn.execute(
+                    "UPDATE t3_thread_recoveries SET status='recovered', resolution_note=?, updated=? "
+                    "WHERE id=?",
+                    (note[:360], _stamp(now_ts), row['id']),
+                )
+            dispatch.log(root, '', 'thread_guard_recovered', f'thread={orig_tid} rec={rec_tid}')
+            continue
+
+        notified = 0
+        if alert_on:
+            body = _format_escalated_alert(
+                proj_title, orig_title, kind, row.get('summary') or '',
+                verdict=verdict, fallback_note=note,
+            )
+            tag = '卡死未解' if kind == 'stall' else '恢复未果'
+            if _record_alert(
+                root, orig_tid, orig_rid, alert_kind, proj_id,
+                (verdict or {}).get('root_cause') or row.get('summary') or note,
+                body,
+                title=f'{tag}·{orig_title[:20]}',
+                now_ts=now_ts,
+            ):
+                notified = 1
+        with _db(root, now_ts=now_ts) as conn:
+            conn.execute(
+                "UPDATE t3_thread_recoveries SET status='escalated', resolution_note=?, notified=?, updated=? "
+                "WHERE id=?",
+                (note[:360], notified, _stamp(now_ts), row['id']),
+            )
+
+
+def _handle_recoverable_incident(
+    root, project, actual, rt, rid, kind, summary, cfg, now_ts, *, alert_title, alert_body, alert_kind=None,
+):
+    tid = actual.get('threadId') or actual.get('id')
+    proj_id = project['project_id']
+    eff_alert_kind = alert_kind or ('stall' if kind == 'stall' else 'failure')
+    if not cfg.get('thread_recovery_enabled'):
+        if cfg.get('thread_failure_alert_enabled'):
+            _record_alert(
+                root, tid, rid, eff_alert_kind, proj_id,
+                summary, alert_body, title=alert_title, now_ts=now_ts,
+            )
+        return
+
+    max_attempts = int(cfg.get('thread_recovery_max_attempts', 2))
+    cooldown = int(cfg.get('thread_recovery_cooldown_seconds', 300))
+    timeout_sec = int(cfg.get('thread_recovery_timeout_seconds', 600))
+    daily_cap = int(cfg.get('thread_recovery_daily_cap', 20))
+    max_concurrent = int(cfg.get('thread_recovery_max_concurrent', 2))
+    failing_provider = '' if kind == 'stall' else (rt.get('run_provider') or actual.get('providerInstanceId') or '')
+    target = _choose_recovery_target(root, failing_provider=failing_provider)
+
+    skip_reason = None
+    with _db(root, now_ts=now_ts) as conn:
+        conn.execute('BEGIN IMMEDIATE')
+        if conn.execute(
+            'SELECT 1 FROM t3_thread_recoveries WHERE thread_id=? AND run_id=? AND incident_kind=?',
+            (tid, rid, kind),
+        ).fetchone():
+            return
+        if _thread_has_active_recovery(conn, tid, now_ts, timeout_sec):
+            return
+        streak, last_ts = _recent_recovery_streak(conn, tid, rt, now_ts)
+        if streak >= max_attempts:
+            skip_reason = f'max_attempts_{max_attempts}'
+        elif last_ts is not None and (now_ts - last_ts) < cooldown:
+            skip_reason = 'thread_cooldown'
+        elif _daily_recovery_count(conn, now_ts) >= daily_cap:
+            skip_reason = 'daily_cap'
+        elif _active_recovery_count(conn, now_ts, timeout_sec) >= max_concurrent:
+            skip_reason = 'max_concurrent'
+
+        if not skip_reason and not target:
+            skip_reason = 'no_recovery_model'
+
+        stamp = _stamp(now_ts)
+        if skip_reason:
+            conn.execute(
+                'INSERT INTO t3_thread_recoveries'
+                '(thread_id,run_id,incident_kind,project_id,summary,status,resolution_note,notified,created,updated) '
+                'VALUES(?,?,?,?,?,?,?,?,?,?)',
+                (tid, rid, kind, proj_id, summary[:360], 'suppressed', skip_reason, 0, stamp, stamp),
+            )
+        else:
+            conn.execute(
+                'INSERT INTO t3_thread_recoveries'
+                '(thread_id,run_id,incident_kind,project_id,summary,recovery_provider,recovery_model,status,notified,created,updated) '
+                'VALUES(?,?,?,?,?,?,?,?,0,?,?)',
+                (tid, rid, kind, proj_id, summary[:360], target['provider'], target['model'], 'launching', stamp, stamp),
+            )
+
+    if skip_reason:
+        if cfg.get('thread_failure_alert_enabled') and skip_reason not in ('thread_cooldown', 'max_concurrent'):
+            _record_alert(
+                root, tid, rid, eff_alert_kind, proj_id,
+                summary, alert_body, title=alert_title, now_ts=now_ts,
+            )
+        return
+
+    title = (actual.get('title') or tid)[:60]
+    launch_project = cfg.get('t3_project_id') or proj_id
+    prompt = build_recovery_prompt(root, project, actual, rt, rid, kind, summary)
+    try:
+        launched = t3_client.start_thread(
+            root,
+            launch_project,
+            target['provider'],
+            target['model'],
+            f'{RECOVERY_TITLE_PREFIX}{title[:24]}',
+            prompt,
+            wait=False,
+            options=target.get('options') or None,
+        )
+        rec_tid = launched.get('thread_id')
+        if launched.get('exit_code') != 0 or not rec_tid:
+            raise RuntimeError(str(launched.get('error') or 'missing_recovery_thread_id')[:200])
+        with _db(root, now_ts=now_ts) as conn:
+            conn.execute(
+                "UPDATE t3_thread_recoveries SET status='investigating', recovery_thread_id=?, updated=? "
+                "WHERE thread_id=? AND run_id=? AND incident_kind=?",
+                (rec_tid, _stamp(now_ts), tid, rid, kind),
+            )
+    except Exception as exc:
+        err = f'{type(exc).__name__}:{str(exc)[:180]}'
+        with _db(root, now_ts=now_ts) as conn:
+            conn.execute(
+                "UPDATE t3_thread_recoveries SET status='launch_failed', resolution_note=?, updated=? "
+                "WHERE thread_id=? AND run_id=? AND incident_kind=?",
+                (err, _stamp(now_ts), tid, rid, kind),
+            )
+        if cfg.get('thread_failure_alert_enabled'):
+            _record_alert(
+                root, tid, rid, eff_alert_kind, proj_id,
+                summary,
+                f'{alert_body}\n（另：拉起自动恢复 Agent 失败：{err}）',
+                title=alert_title,
+                now_ts=now_ts,
+            )
+
+
 def _handle_manual_failed_thread(root, project, th, info, rt, cfg, now_ts, auth_cutoff, alert_cutoff):
     tid = th.get('threadId') or th.get('id')
     actual = info.get('thread') or {}
@@ -495,6 +986,8 @@ def _handle_manual_failed_thread(root, project, th, info, rt, cfg, now_ts, auth_
     if not rid or str(actual.get('status') or '').lower() not in ('failed', 'error'):
         return
     if _is_child_or_archived(actual) or actual.get('activeRunId') or rt.get('user_stopped'):
+        return
+    if _has_active_mcp_creator(root, tid, actual):
         return
 
     completed_ts = dispatch._parse_iso_epoch(rt.get('completed_at')) or dispatch._parse_iso_epoch(actual.get('updatedAt'))
@@ -580,15 +1073,15 @@ def _handle_manual_failed_thread(root, project, th, info, rt, cfg, now_ts, auth_
             elif last_ts is not None and (now_ts - last_ts) < cooldown:
                 gate_action = 'cooldown'
         if gate_action == 'breaker':
-            if cfg.get('thread_failure_alert_enabled'):
-                _record_alert(
-                    root, tid, rid, 'auth_failed', project['project_id'],
-                    auth_sig['matched_text'],
+            _handle_recoverable_incident(
+                root, project, actual, rt, rid, 'auth_failed', auth_sig['matched_text'][:240], cfg, now_ts,
+                alert_title=f'重连超限·{title[:22]}',
+                alert_body=(
                     f'项目「{proj_title}」线程《{title}》401 自动重连已连续失败 {max_attempts} 次，已停止自动重试。\n'
-                    f'原因：{auth_sig["matched_text"][:220]}\n引用本条回复可继续指挥该线程。',
-                    title=f'重连超限·{title[:22]}',
-                    now_ts=now_ts,
-                )
+                    f'原因：{auth_sig["matched_text"][:220]}\n引用本条回复可继续指挥该线程。'
+                ),
+                alert_kind='auth_failed',
+            )
             return
         if gate_action in ('daily_cap', 'cooldown'):
             return
@@ -623,14 +1116,12 @@ def _handle_manual_failed_thread(root, project, th, info, rt, cfg, now_ts, auth_
                     "UPDATE t3_auth_reconnects SET status='send_failed', reason=?, updated=? WHERE thread_id=? AND run_id=?",
                     (str(exc)[:240], _stamp(now_ts), tid, rid),
                 )
-            if cfg.get('thread_failure_alert_enabled'):
-                _record_alert(
-                    root, tid, rid, 'auth_failed', project['project_id'],
-                    str(exc),
-                    f'项目「{proj_title}」线程《{title}》401 自动重连发送失败：{str(exc)[:200]}\n引用本条回复可继续指挥该线程。',
-                    title=f'重连失败·{title[:22]}',
-                    now_ts=now_ts,
-                )
+            _handle_recoverable_incident(
+                root, project, actual, rt, rid, 'auth_failed', str(exc)[:240], cfg, now_ts,
+                alert_title=f'重连失败·{title[:22]}',
+                alert_body=f'项目「{proj_title}」线程《{title}》401 自动重连发送失败：{str(exc)[:200]}\n引用本条回复可继续指挥该线程。',
+                alert_kind='auth_failed',
+            )
             return
 
         with _db(root, now_ts=now_ts) as conn:
@@ -654,16 +1145,15 @@ def _handle_manual_failed_thread(root, project, th, info, rt, cfg, now_ts, auth_
                     )
         return
 
-    if cfg.get('thread_failure_alert_enabled'):
+    if cfg.get('thread_failure_alert_enabled') or cfg.get('thread_recovery_enabled'):
         if completed_ts is not None and completed_ts < alert_cutoff:
             return
         summary = _concise_error_summary(actual, rt, last_reply, actual.get('status'))
-        _record_alert(
-            root, tid, rid, 'failure', project['project_id'],
-            summary,
-            f'项目「{proj_title}」线程《{title}》异常终止。\n原因：{summary}\n引用本条回复即可直接向原线程续跑或调整。',
-            title=f'任务中断·{title[:22]}',
-            now_ts=now_ts,
+        _handle_recoverable_incident(
+            root, project, actual, rt, rid, 'failure', summary, cfg, now_ts,
+            alert_title=f'任务中断·{title[:22]}',
+            alert_body=f'项目「{proj_title}」线程《{title}》异常终止。\n原因：{summary}\n引用本条回复即可直接向原线程续跑或调整。',
+            alert_kind='failure',
         )
 
 
@@ -677,9 +1167,16 @@ def _check_stalled_thread(root, project, th, cfg, now_ts, guard_enabled_ts):
         return
     if th.get('blockedOnThreadWait') or int(th.get('pendingRequestCount') or 0) > 0:
         return
+    if _has_active_mcp_creator(root, tid, th):
+        return
     with _db(root) as conn:
         if conn.execute(
             "SELECT 1 FROM t3_thread_alerts WHERE thread_id=? AND run_id=? AND alert_kind='stall'",
+            (tid, rid),
+        ).fetchone():
+            return
+        if conn.execute(
+            "SELECT 1 FROM t3_thread_recoveries WHERE thread_id=? AND run_id=? AND incident_kind='stall'",
             (tid, rid),
         ).fetchone():
             return
@@ -725,30 +1222,34 @@ def _check_stalled_thread(root, project, th, cfg, now_ts, guard_enabled_ts):
     title = (fresh.get('title') or th.get('title') or tid)[:60]
     proj_title = project.get('title') or project['project_id']
     mins = max(1, int(round(silent_seconds / 60.0)))
-    _record_alert(
-        root,
-        tid,
-        rid,
-        'stall',
-        project['project_id'],
-        f'stalled_{mins}m',
-        f'项目「{proj_title}」线程《{title}》已连续约 {mins} 分钟无新进展（状态仍为 {fresh.get("status")}），疑似卡死。\n'
-        f'引用本条回复可继续探测或重发指令。',
-        title=f'疑似卡死·{title[:22]}',
-        now_ts=now_ts,
+    _handle_recoverable_incident(
+        root, project, fresh, rt, rid, 'stall', f'stalled_{mins}m', cfg, now_ts,
+        alert_title=f'疑似卡死·{title[:22]}',
+        alert_body=(
+            f'项目「{proj_title}」线程《{title}》已连续约 {mins} 分钟无新进展（状态仍为 {fresh.get("status")}），疑似卡死。\n'
+            f'引用本条回复可继续探测或重发指令。'
+        ),
+        alert_kind='stall',
     )
 
 
 def sweep_all_threads(root, *, now=None):
-    """Sweep all active T3 projects for 401 reconnects, non-quota failures, and stalled runs."""
+    """Sweep all active T3 projects for 401 reconnects, recovery agents, failure alerts, and stalled runs."""
     cfg = t3_client.load_config(root)
     auth_on = bool(cfg.get('auth_reconnect_enabled'))
     alert_on = bool(cfg.get('thread_failure_alert_enabled'))
+    recovery_on = bool(cfg.get('thread_recovery_enabled'))
     stall_on = bool(cfg.get('stall_watch_enabled'))
-    if not (auth_on or alert_on or stall_on):
+    if not (auth_on or alert_on or recovery_on or stall_on):
         return
 
     now_ts = time.time() if now is None else float(now)
+    if recovery_on:
+        try:
+            _poll_active_recoveries(root, cfg, now_ts)
+        except Exception as exc:
+            dispatch.log(root, '', 'thread_guard_recovery_poll_error', str(exc))
+
     with _db(root) as conn:
         enabled_iso = conn.execute(
             "SELECT value FROM thread_guard_meta WHERE key='guard_enabled_at'"
@@ -772,7 +1273,7 @@ def sweep_all_threads(root, *, now=None):
                 continue
             status = str(th.get('status') or '').lower()
 
-            if status in ('failed', 'error') and (auth_on or alert_on):
+            if status in ('failed', 'error') and (auth_on or alert_on or recovery_on):
                 if not rid:
                     continue
                 upd = dispatch._parse_iso_epoch(th.get('updatedAt'))
@@ -780,7 +1281,7 @@ def sweep_all_threads(root, *, now=None):
                     continue
                 try:
                     with _db(root) as conn:
-                        if _owned_by_feiyu(conn, tid):
+                        if _owned_by_feiyu(conn, tid) or _is_recovery_thread(conn, tid):
                             continue
                         if conn.execute(
                             'SELECT 1 FROM t3_auth_reconnects WHERE thread_id=? AND run_id=?',
@@ -789,6 +1290,11 @@ def sweep_all_threads(root, *, now=None):
                             continue
                         if conn.execute(
                             "SELECT 1 FROM t3_thread_alerts WHERE thread_id=? AND run_id=? AND alert_kind IN ('failure','validation_required','auth_failed')",
+                            (tid, rid),
+                        ).fetchone():
+                            continue
+                        if conn.execute(
+                            "SELECT 1 FROM t3_thread_recoveries WHERE thread_id=? AND run_id=? AND incident_kind IN ('failure','auth_failed')",
                             (tid, rid),
                         ).fetchone():
                             continue
@@ -809,6 +1315,9 @@ def sweep_all_threads(root, *, now=None):
 
             elif status in _ACTIVE_STATUSES and stall_on:
                 try:
+                    with _db(root) as conn:
+                        if _is_recovery_thread(conn, tid):
+                            continue
                     _check_stalled_thread(root, project, th, cfg, now_ts, guard_enabled_ts)
                 except Exception as exc:
                     dispatch.log(root, '', 'thread_guard_stall_error', f'{tid} {exc}')

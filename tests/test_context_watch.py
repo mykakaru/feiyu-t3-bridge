@@ -243,8 +243,8 @@ class ContextWatchTests(unittest.TestCase):
         self.assertEqual(render(entries),bare)
         entries['b'] = dict(risk_level='watch',used_tokens=380000,classification='protected')
         entries['c'] = dict(risk_level='high_cold_risk',used_tokens=180000,context_window=258400)
-        self.assertEqual(render(entries),bare.decode().replace('b · 运行中','b · 运行中 [380K·保护]')
-                         .replace('c · 运行中','c · 运行中 [180K/258K·冷风险]').encode())
+        self.assertEqual(render(entries),bare.decode().replace('[B]  · b\n    状态：运行中','[B]  · b\n    状态：运行中 [380K·保护]')
+                         .replace('[C]  · c\n    状态：运行中','[C]  · c\n    状态：运行中 [180K/258K·冷风险]').encode())
         path = self.root / watch.STATUS
         for raw in (None,b'[',b'[]',b'{"threads":true}'):
             if raw:

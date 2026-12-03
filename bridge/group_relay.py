@@ -94,6 +94,64 @@ PRIVATE_OR_SELF_NAMES = {
 }
 VAGUE_GROUP_NAMES = VAGUE_GROUP_REFS | ABSTRACT_GROUP_NAMES | PRIVATE_OR_SELF_NAMES
 
+_EXTERNAL_DEST_HINT_RE = re.compile(
+    r'(?i)(?:群|邮件|邮箱|小爱|claude|克劳德|大肥鱼|他们|她们|别人|对方|同事|另一个|其他|别的)'
+)
+_SELF_PRONOUN_RE = re.compile(
+    r'^(?:给)?(?:我|本人|自己|我自己|主人|咱|咱们)'
+    r'(?:$|(?=(?:的)?(?:这里|这边|这儿|这头|这|手上|手里|那边|那里|私聊|企微|微信|手机|电脑|号|'
+    r'(?:先|来|再|去|就|都)?(?:看|瞧|瞅|审|核|验|选|挑|测|用|查|读|听|评|收|留)|'
+    r'过目|把关|参考|备查|确认|一下|一哈|一份|等|就行|即可|就好|好了|吧|啊|呀|哦|哈|嘛|呢|了)))'
+)
+_CURRENT_PLACE_RE = re.compile(
+    r'^(?:这里|这边|这儿|这头|原会话|本会话|当前会话|当前窗口|本窗口|当前bot|当前机器人|'
+    r'原窗口|原通道|原bot|原机器人|原路|原处|本端|原地|原私聊|本私聊|我的私聊|本人私聊|我私聊|私聊)'
+    r'(?:$|来看|来看看|看看|看下|看一下|看一眼|看|审阅|审核|过目|核对|确认|一下|就行|即可|就好|好了|吧|啊|呀|哦|哈|嘛|呢)',
+    re.I,
+)
+_GROUP_PLACE_RE = re.compile(
+    r'^(?:原群|本群|这个群|当前群|群里|群内|大肥鱼)'
+    r'(?:里|内|来看|来看看|看看|看下|看一下|看一眼|看|审阅|核对|确认|一下|就行|即可|就好|好了|吧|啊|呀|哦|哈|嘛|呢)*$',
+    re.I,
+)
+_CHANNEL_BOT_RE = {
+    'private_bot': re.compile(
+        r'^(?:claude|克劳德)(?:私聊|窗口|会话|bot|机器人|这里|这边|这儿|这|看看|看下|看一下|看|审阅|过目|一下|就行|即可|就好|吧|啊|呀|哦|哈|嘛|呢|\s)*$',
+        re.I,
+    ),
+    'feiyu': re.compile(
+        r'^(?:大肥鱼)(?:私聊|窗口|会话|bot|机器人|这里|这边|这儿|这|看看|看下|看一下|看|审阅|过目|一下|就行|即可|就好|吧|啊|呀|哦|哈|嘛|呢|\s)*$',
+        re.I,
+    ),
+}
+
+
+def is_non_group_self_target(text):
+    """Return True when a recipient phrase refers to the speaker/current window rather than a group."""
+    clean = (text or '').strip(' ，,。；;！!：:「」『』【】《》"\'')
+    if not clean or '群' in clean:
+        return False
+    if clean.lower() in PRIVATE_OR_SELF_NAMES or NON_GROUP_RECIPIENT.search(clean):
+        return True
+    return bool(_SELF_PRONOUN_RE.match(clean) or _CURRENT_PLACE_RE.match(clean))
+
+
+def is_current_recipient(value, *, chattype='single', bot_channel=None):
+    """Return True when `value` in a delivery clause refers to the current bot/chat."""
+    clean = (value or '').strip(' ，,。；;！!：:「」『』【】《》"\'')
+    if not clean:
+        return False
+    if chattype == 'group':
+        if _GROUP_PLACE_RE.fullmatch(clean):
+            return True
+    else:
+        bot_key = 'private_bot' if bot_channel == 'private_bot' else 'feiyu'
+        if _CHANNEL_BOT_RE[bot_key].fullmatch(clean):
+            return True
+    if _EXTERNAL_DEST_HINT_RE.search(clean):
+        return False
+    return bool(_CURRENT_PLACE_RE.match(clean) or _SELF_PRONOUN_RE.match(clean))
+
 CONFIRM_SEND_RE = re.compile(
     r'^(?:【)?(?:发|发送|确认发|确认发送|同意发送|发吧)(?:[\s：:]+(D-[0-9a-f]{4,8}))?(?:】)?(?:\s+(D-[0-9a-f]{4,8}))?[。！!]*$',
     re.I,
@@ -681,19 +739,27 @@ def parse_group_target(text, quotes=()):
     if m_fid and re.search(r'发|回|答|群|处理|查', raw):
         return {'kind': 'followup', 'value': 'F-' + m_fid.group(1).upper(), 'mode': mode}
 
-    # 3. Quoting a push card 【群友提问待处理 · F-xxxxxx】 + 原群 intent
-    quoted_fids = []
-    for q in (quotes or ()):
-        if isinstance(q, str):
-            for hit in FOLLOWUP_ID_RE.findall(q):
-                quoted_fids.append('F-' + hit.upper())
-    if quoted_fids and (ORIG_GROUP_WORDS.search(raw) or re.search(r'(?:发|回|答).{0,4}群', raw)):
-        return {'kind': 'followup', 'value': quoted_fids[0], 'mode': mode}
-
     if NEGATED_GROUP_SEND.search(raw):
         return None
 
-    # 4. Natural group name ("发到AI测试群" / "发到男主适配" / "发到peter的那个群" / "在交互系统优化群群里回答")
+    # 3. Quoting a push card 【群友提问待处理 · F-xxxxxx】 -> default to cross_group_draft unless owner opts out
+    quoted_fids = []
+    quoted_push_fids = []
+    for q in (quotes or ()):
+        if isinstance(q, str):
+            is_push_card = '群友提问待处理' in q or not (TASK_RECEIPT_QUOTE_RE.match(q.strip()) or CLARIFY_QUOTE_RE.search(q))
+            for hit in FOLLOWUP_ID_RE.findall(q):
+                fid_code = 'F-' + hit.upper()
+                quoted_fids.append(fid_code)
+                if is_push_card:
+                    quoted_push_fids.append(fid_code)
+    if quoted_fids and (ORIG_GROUP_WORDS.search(raw) or re.search(r'(?:发|回|答).{0,4}群', raw)):
+        return {'kind': 'followup', 'value': quoted_fids[0], 'mode': mode}
+
+    if quoted_push_fids and not re.search(r'(?:只回(?:我)?私聊|仅(?:回)?私聊|只发给我|私发给我|私聊给我|私聊我|只查不发|先别发)', raw):
+        return {'kind': 'followup', 'value': quoted_push_fids[0], 'mode': mode}
+
+    # 4. Natural group name ("发到AI测试群" / "发到角色联调" / "发到alice的那个群" / "在交互系统优化群群里回答")
     for pattern in (IN_GROUP_ANSWER, NATURAL_GROUP_DEST):
         for m in pattern.finditer(raw):
             cand = m.group(1).strip(' ，,。；;！!：:「」『』【】《》"\'')
@@ -702,8 +768,8 @@ def parse_group_target(text, quotes=()):
                 continue
             if cand in VAGUE_GROUP_REFS:
                 return {'kind': 'vague', 'value': cand, 'mode': mode}
-            # Require either explicit "群" cue or not clearly a private/bot/person/file noun
-            if NON_GROUP_RECIPIENT.search(cand):
+            # Require either explicit "群" cue or not clearly a private/bot/person/file/self noun
+            if NON_GROUP_RECIPIENT.search(cand) or is_non_group_self_target(cand):
                 continue
             mf = FOLLOWUP_ID_RE.search(cand)
             if mf:

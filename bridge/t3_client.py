@@ -207,6 +207,39 @@ def inspect_thread_runtime(root, thread_id, *, run_id=None, active_only=False):
     return snapshot
 
 
+def inspect_mcp_creator_active(root, thread_id):
+    """Return True if an MCP-created thread's senderThreadId is currently an active thread."""
+    if not thread_id:
+        return False
+    try:
+        with contextlib.closing(_projection(root)) as conn:
+            row = conn.execute(
+                "SELECT json_extract(payload_json, '$.senderThreadId') FROM orchestration_v2_projection_messages "
+                "WHERE thread_id=? AND json_extract(payload_json, '$.senderThreadId') IS NOT NULL "
+                "ORDER BY created_at ASC LIMIT 1",
+                (thread_id,),
+            ).fetchone()
+            sender = row[0] if row else None
+            if not sender or sender == thread_id:
+                return False
+            active = _ACTIVE_THREAD_STATUSES | {'waiting'}
+            run = conn.execute(
+                'SELECT status FROM orchestration_v2_projection_runs WHERE thread_id=? ORDER BY ordinal DESC LIMIT 1',
+                (sender,),
+            ).fetchone()
+            if run and str(run[0] or '').lower() in active:
+                return True
+            th = conn.execute(
+                "SELECT json_extract(payload_json, '$.status') FROM orchestration_v2_projection_threads WHERE thread_id=?",
+                (sender,),
+            ).fetchone()
+            if th and str(th[0] or '').lower() in active:
+                return True
+    except (OSError, ValueError, sqlite3.Error):
+        pass
+    return False
+
+
 def inspect_native_model(root, thread_id, *, provider_thread_id=None):
     """Read the Antigravity transcript associated with a projected provider thread."""
     observed = dict(native_model=None, native_thread_id=None, source=None)
@@ -378,7 +411,7 @@ def live_catalog(root=None):
                 cur = desc.get('currentValue')
                 if not cur:
                     cur = next((o.get('id') for o in desc.get('options', []) if isinstance(o, dict) and o.get('isDefault')), None)
-                if did in ('thought_level', 'reasoningEffort', 'effort'):
+                if did in ('thought_level', 'reasoningEffort', 'effort', 'variant'):
                     option_id = did
                     efforts = list(dict.fromkeys(opts))
                     default_effort = cur if cur in efforts else (efforts[0] if efforts else None)
@@ -408,7 +441,7 @@ def resolve_model_options(root, provider, model, effort=None, extra_options=None
     entry = next((row for row in catalog.get('models', [])
                   if row['provider'] == provider and row['id'] == model), None)
     option_id = entry.get('option_id') if entry is not None else {
-        'antigravity': 'thought_level', 'codex': 'reasoningEffort', 'claude': 'effort',
+        'antigravity': 'thought_level', 'codex': 'reasoningEffort', 'claude': 'effort', 'opencode': 'variant',
     }.get(provider)
     if effort is not None:
         if not option_id:

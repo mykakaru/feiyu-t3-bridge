@@ -20,7 +20,12 @@ REVIEW_AUTHORIZED = 'member_review_authorized'
 REVIEW_NOTICES = (REVIEW_PENDING, REVIEW_AUTHORIZED)
 REVIEW_WAIT_SECONDS = 300
 TAG = re.compile(r'【回报[：:]\s*([^】]{1,60})】')
-PRIVATE = re.compile(r'(?:结果|结论|回报|报告|答复)(?:请|只|仅|最后|直接|改为|改到|改)?(?:发(?:到|回|给)?|回复到?|回到?|送到)?(?:本人私聊|我的私聊|我私聊|企微私聊|私聊给我|私发给我)|(?:私聊|私发)(?:回报|发)?给我')
+PRIVATE = re.compile(
+    r'(?:结果|结论|回报|报告|答复)(?:请|只|仅|最后|直接|改为|改到|改)?(?:发(?:到|回|给)?|回复到?|回到?|送到)?'
+    r'(?:本人私聊|我的私聊|我私聊|企微私聊|私聊给我|私发给我|私聊我|私发我|单独发(?:给)?我|只发(?:给)?我|私下(?:发|给)?我)'
+    r'|(?:私聊|私发|私下)(?:回报|发|回)?(?:给)?我'
+    r'|(?:别|不要|不用|无需)回群.{0,12}(?:私聊|私发|单独|(?:发|回)(?:给)?我)'
+)
 OTHER = re.compile(r'(?:结果|结论|回报|报告|答复).{0,9}?(?:发(?:给|到|至|往)|回到|投递到|同步到|贴到)\s*([^，。；！\n]{1,45})')
 QUIET = re.compile(r'无需回复|不用回复|不要回复|不用回报|不要回报|不要回群|不用回群|仅面板|只在面板|do not reply|no reply needed',re.I)
 
@@ -111,7 +116,11 @@ def still_pending(c, cid):
 
 
 def destination(item, owner):
+    import group_relay
+
     text = item['direct']
+    chattype = item.get('chattype', 'single')
+    private_dest = 'owner_private' if chattype == 'group' else 'original'
     tags = TAG.findall(text)
     if tags:
         if len(tags) != 1:
@@ -122,36 +131,22 @@ def destination(item, owner):
         if tag in ('原路','原群','原私聊','原会话'):
             return 'original'
         if tag in ('本人私聊','我的私聊','私聊给我') and owner:
-            return 'owner_private'
-        if tag=='执行者原群' and owner and item['chattype']=='group':
+            return private_dest
+        if tag=='执行者原群' and owner and chattype=='group':
             return 'native_original'
         return 'needs_destination'
     if PRIVATE.search(text):
-        return 'owner_private' if owner else 'needs_destination'
-    if re.search(r'(结果|结论|报告|答复|回报).{0,7}(私聊我|私发我|单独发我|只发给我|私下给我)|别回群.{0,8}私聊我',text):
-        return 'owner_private' if owner else 'needs_destination'
+        return private_dest if owner else 'needs_destination'
     if QUIET.search(text):
         return 'quiet'
-    if owner and item['chattype'] == 'single':
-        import group_relay
+    if owner and chattype == 'single':
         target_spec = group_relay.parse_group_target(text, item.get('quotes', ()))
         if target_spec:
             return 'cross_group_direct' if target_spec['mode'] == 'direct' else 'cross_group_draft'
     for match in OTHER.finditer(text):
-        value = match[1].strip(' ，。！')
-        value_low = value.lower()
-        same = ('原会话','原路','这里','本会话')
-        if item['chattype'] == 'group':
-            same += ('原群','本群','这个群','当前群','群里')
-        else:
-            same += ('原私聊','本私聊','我','本人')
-            if item.get('bot_channel') == 'private_bot':
-                same += ('claude', '克劳德', 'claude私聊', '克劳德私聊', '克劳德bot', 'claude bot')
-            else:
-                same += ('大肥鱼', '大肥鱼私聊')
-        if value_low not in same:
+        if not group_relay.is_current_recipient(match[1], chattype=chattype, bot_channel=item.get('bot_channel')):
             return 'needs_destination'
-    if (item['chattype']=='single' and re.search(r'(发群里|发到群里|回到群里|原群回报|由大肥鱼发群)',text)
+    if (chattype=='single' and re.search(r'(?<![别勿])(?<!不要)(?<!不用)(?<!无需)(?:发群里|发到群里|回到群里|原群回报|由大肥鱼发群)',text)
             or re.search(r'(?:结果|答复|回报|结论).{0,10}(?:在小爱|在另.{0,4}会话|用邮件|发邮件|别发原|不要在原|换个群)',text)):
         return 'needs_destination'
     return 'original'
@@ -240,8 +235,10 @@ def ack_text(c,row):
                     model_hint=f"，已按指定模型 {exp['model']}{eff}{tier} 派入 T3"
                 else:
                     m=ctx.get('model') or 'gemini-4-hydrogen'
-                    e=ctx.get('reasoning_effort') or 'high'
-                    model_hint=f"，已派入 T3（{m} {e}）初步评估"
+                    e=ctx.get('reasoning_effort') or ''
+                    eff_part=f' {e}' if e else ''
+                    action_label='快速查答' if ctx.get('group_qa') else '初步评估'
+                    model_hint=f"，已派入 T3（{m}{eff_part}）{action_label}"
             except (ValueError,TypeError):
                 model_hint='，已派入 T3 评估办理'
         else:
@@ -253,12 +250,15 @@ def ack_text(c,row):
         m_fb=re.match(r'^原事项〔([0-9a-f]{7})〕已结束，已携引用上下文作为新任务办理。$',note_text,re.I)
         m_hist=re.match(r'^引用历史收据〔([0-9a-f]{7})〕上下文，已作为新任务办理。$',note_text,re.I)
         m_relay=re.match(r'^原 Agent〔(A-[0-9a-f]{4,8})〕([^，。]{1,40})，已自动转为新任务办理。$',note_text,re.I)
+        m_qt=re.match(r'^引用会话（([^）]+)）上下文，已按新任务办理。$',note_text)
         if m_fb:
             model_hint+=f'（原事项〔{m_fb.group(1)}〕已结束，已携引用上下文按新任务办理）'
         elif m_hist:
             model_hint+=f'（已携引用历史收据〔{m_hist.group(1)}〕上下文按新任务办理）'
         elif m_relay:
             model_hint+=f'（原 Agent〔{m_relay.group(1).upper()}〕{m_relay.group(2)}，已自动转为新任务办理）'
+        elif m_qt:
+            model_hint+=f'（已携引用会话 {m_qt.group(1)} 上下文按新任务办理）'
     return '已收到〔'+row['id'][-7:]+'〕'+model_hint+suffix+'。'
 
 
