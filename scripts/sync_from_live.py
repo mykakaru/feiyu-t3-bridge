@@ -28,6 +28,9 @@ BRIDGE_DIR = REPO_ROOT / "bridge"
 TESTS_DIR = REPO_ROOT / "tests"
 LOCAL_REDACT = REPO_ROOT / ".sync-redact.local.json"
 
+REQUIRED_BRIDGE_FILES = ("bridge_updater.py", "version.json")
+REQUIRED_TEST_FILES = ("test_bridge_updater.py",)
+
 
 def load_local_replacements() -> dict[str, str]:
     if not LOCAL_REDACT.is_file():
@@ -76,16 +79,20 @@ def main() -> int:
     tid_map: dict[str, str] = {}
 
     synced = 0
-    for target_dir in (BRIDGE_DIR, TESTS_DIR):
-        for existing in sorted(target_dir.iterdir()):
-            if not existing.is_file() or existing.name == "__init__.py":
-                continue
-            live_file = src / existing.name
+    for target_dir, required in ((BRIDGE_DIR, REQUIRED_BRIDGE_FILES), (TESTS_DIR, REQUIRED_TEST_FILES)):
+        names = {
+            existing.name
+            for existing in target_dir.iterdir()
+            if existing.is_file() and existing.name != "__init__.py"
+        }
+        names.update(required)
+        for name in sorted(names):
+            live_file = src / name
             if not live_file.is_file():
                 continue
             raw = live_file.read_text(encoding="utf-8", errors="replace")
             cleaned = sanitize_text(raw, local_repls, wrk_map, tid_map)
-            existing.write_text(cleaned, encoding="utf-8", newline="\n")
+            (target_dir / name).write_text(cleaned, encoding="utf-8", newline="\n")
             synced += 1
 
     print(f"Synced {synced} tracked files from {src}.")

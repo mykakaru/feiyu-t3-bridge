@@ -104,8 +104,14 @@ python watchdog.py status
 
 ```powershell
 $csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
-& $csc /target:winexe /out:WecomBridge.exe /r:System.Windows.Forms.dll /r:System.Drawing.dll WecomBridge.cs
+& $csc /nologo /target:winexe /utf8output /out:WecomBridge.exe /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Web.Extensions.dll WecomBridge.cs
 ```
+
+### 在线自动检查更新与本地热更新
+
+- `bridge/version.json` 记录当前安装版本号与仓库源（默认 `mykakaru/feiyu-t3-bridge`）。
+- 托盘程序默认每 **3 天** 自动检查 GitHub Releases（兼容 `bridge/version.json` 兜底），也可在「模型与路由设置 → 版本与自动更新」或托盘右键菜单中随时切换周期或手动点击「立即检查更新」。
+- 点击弹窗中的「立即更新」将下载官方源码包、自动备份待覆盖源码至 `backups/pre-update-*`，**严格保留**本机配置、DPAPI 凭据、数据库与队列；若 `WecomBridge.cs` 有变更，自动调用本机 `csc.exe` 重编托盘并平滑重启。
 
 ### 注册 Windows 3 分钟兜底计划任务（可选）
 

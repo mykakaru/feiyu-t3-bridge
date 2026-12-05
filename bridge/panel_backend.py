@@ -127,6 +127,7 @@ def watchdog_history(root, limit=16):
 
 def snapshot():
     from command_routing import enabled, select
+    import bridge_updater
     import conclusion_notes
     from model_catalog import options as model_options
     from settings import read as prefs
@@ -223,6 +224,7 @@ def snapshot():
         'jobs': t['jobs'],
         'log': rows[:180],
         'conclusions': conclusion_notes.list_panel_data(ROOT),
+        'update': bridge_updater.get_update_snapshot(ROOT),
     }
 
 
@@ -271,6 +273,54 @@ def main():
     if action == 'resolve_followup':
         import conclusion_notes
         return conclusion_notes.panel_resolve_followup(ROOT, json.load(sys.stdin).get('id', ''))
+    if action == 'update_status':
+        import bridge_updater
+        return bridge_updater.get_update_snapshot(ROOT)
+    if action == 'update_check':
+        import bridge_updater
+        raw = sys.stdin.read().strip()
+        data = json.loads(raw) if raw else {}
+        return bridge_updater.check_for_updates(ROOT, force=bool(data.get('force')))
+    if action == 'update_save_settings':
+        import bridge_updater
+        from t3_dispatch import log
+        data = json.load(sys.stdin)
+        days = int(data.get('interval_days', bridge_updater.DEFAULT_INTERVAL_DAYS))
+        enabled_flag = data.get('enabled')
+        res = bridge_updater.save_update_config(
+            ROOT,
+            days,
+            enabled=None if enabled_flag is None else bool(enabled_flag),
+            clear_skipped=bool(data.get('clear_skipped')),
+        )
+        label = '仅手动检查' if res['interval_days'] == 0 else f'每 {res["interval_days"]} 天自动检查'
+        log(ROOT, '', 'settings_saved', f'自动更新设置已保存（{label}）')
+        return res
+    if action == 'update_skip':
+        import bridge_updater
+        data = json.load(sys.stdin)
+        return bridge_updater.skip_version(ROOT, data.get('version'))
+    if action == 'update_remind':
+        import bridge_updater
+        raw = sys.stdin.read().strip()
+        data = json.loads(raw) if raw else {}
+        hours = float(data.get('hours', bridge_updater.DEFAULT_REMIND_HOURS))
+        return bridge_updater.remind_later(ROOT, hours=hours)
+    if action == 'update_apply':
+        import bridge_updater
+        from t3_dispatch import log
+        raw = sys.stdin.read().strip()
+        data = json.loads(raw) if raw else {}
+        res = bridge_updater.apply_update(
+            ROOT,
+            zipball_url=data.get('zipball_url') or None,
+            target_version=data.get('target_version') or None,
+            restart_services=bool(data.get('restart_services', True)),
+            tray_pid=int(data['tray_pid']) if data.get('tray_pid') else None,
+            restore_panel=bool(data.get('restore_panel')),
+        )
+        log(ROOT, '', 'bridge_updated', f'本地热更新完成：{res.get("previous_version")} -> {res.get("new_version")}')
+        return res
     if action == 'start':
         import os
         env = dict(os.environ)

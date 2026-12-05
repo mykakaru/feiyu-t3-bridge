@@ -21,6 +21,9 @@ DEFAULT = {
     'group_qa_model': dict(DEFAULT_GROUP_QA),
     'escalation_model': dict(DEFAULT_ESCALATION),
     'clarification_mode': 'strict',
+    'update_check_enabled': True,
+    'update_check_interval_days': 3,
+    'update_repo': 'mykakaru/feiyu-t3-bridge',
     # Legacy compatibility fields retained as read-only nulls
     'personal_model': None,
     'group_readonly_model': None,
@@ -97,6 +100,19 @@ def read(root):
                     result['escalation_model'] = model_spec(cfg['escalation_model'])
                 if cfg.get('clarification_mode') in ('strict', 'standard'):
                     result['clarification_mode'] = cfg['clarification_mode']
+                if 'update_check_interval_days' in cfg:
+                    try:
+                        days = int(cfg['update_check_interval_days'])
+                        if days in (0, 1, 3, 7):
+                            result['update_check_interval_days'] = days
+                    except (TypeError, ValueError):
+                        pass
+                if 'update_check_enabled' in cfg:
+                    result['update_check_enabled'] = bool(cfg['update_check_enabled']) and result['update_check_interval_days'] > 0
+                else:
+                    result['update_check_enabled'] = result['update_check_interval_days'] > 0
+                if isinstance(cfg.get('update_repo'), str) and cfg['update_repo'].strip():
+                    result['update_repo'] = cfg['update_repo'].strip()
         except (OSError, ValueError, TypeError):
             result['settings_error'] = 'invalid_t3_config_using_defaults'
     legacy_path = root / 'routing_settings.json'
@@ -157,6 +173,32 @@ def write_t3_preferences(root, entry_model, escalation_model, clarification_mode
         )
         if group_qa is not None:
             existing['group_qa_model'] = group_qa
+        _atomic_write_json(path, existing)
+    return read(root)
+
+
+def write_update_preferences(root, *, enabled=True, interval_days=3, repo=None):
+    root = Path(root)
+    days = int(interval_days)
+    if days not in (0, 1, 3, 7):
+        raise ValueError('unsupported update_check_interval_days')
+    effective_enabled = bool(enabled) and days > 0
+    effective_days = days if effective_enabled else 0
+    path = root / 't3-bridge-config.json'
+    from win_runtime import SingleInstance
+    with SingleInstance('ModelPreferences', root) as writer:
+        if not writer.acquired:
+            raise RuntimeError('model_settings_busy')
+        try:
+            existing = json.loads(path.read_text(encoding='utf-8-sig'))
+        except FileNotFoundError:
+            existing = {}
+        if not isinstance(existing, dict):
+            raise ValueError('invalid_settings_object')
+        existing['update_check_enabled'] = effective_enabled
+        existing['update_check_interval_days'] = effective_days
+        if repo:
+            existing['update_repo'] = str(repo).strip()
         _atomic_write_json(path, existing)
     return read(root)
 

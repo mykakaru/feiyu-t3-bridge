@@ -56,5 +56,8 @@
   "thread_recovery_cooldown_seconds": 300,
   "thread_recovery_daily_cap": 20,
   "thread_recovery_max_concurrent": 2,
-  "thread_recovery_timeout_seconds": 600
+  "thread_recovery_timeout_seconds": 600,
+  "update_check_enabled": true,
+  "update_check_interval_days": 3,
+  "update_repo": "mykakaru/feiyu-t3-bridge"
 }
