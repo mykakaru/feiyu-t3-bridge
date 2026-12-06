@@ -485,7 +485,10 @@ class PrivateFiles(unittest.TestCase):
         big_mp4 = self.work / "outputs" / "full_quality_4k.mp4"
         big_mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 20_500_000)
         with tempfile.TemporaryDirectory() as tmp, patch.object(files, "_compress_video") as compress_mock:
-            with self.assertRaisesRegex(files.FileIssue, "跳过自动压制并保留本地原片"):
+            with self.assertRaisesRegex(
+                files.FileIssue,
+                "跳过自动压制并保留本地原片.*严禁使用 `gpt-6\\.2-sol`.*优先试 `gpt-6\\.1-sol`.*遍试所有可用 Codex 原生模型.*最多 3 段.*拆不出 3 段以内",
+            ):
                 files.prepare_deliverable(big_mp4, tmp)
             compress_mock.assert_not_called()
 
