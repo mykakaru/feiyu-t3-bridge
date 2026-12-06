@@ -285,7 +285,21 @@ def _format_pending_group_section(manifest):
     return '\n'.join(lines)
 
 
-def _common_header(work, context, *, include_clarifications=True):
+def _case_note_instruction(context, group_fast=False):
+    if context['manifest'].get('return_route') == 'quiet':
+        return ''
+    if group_fast:
+        return '群内快查快答直接完成。只有升级时才填写 escalate.triage_summary，让桥把思路发到主人大肥鱼私聊。'
+    cmd = f'python "{Path(__file__).resolve().with_name("bridge_control.py")}" case-note --case-id {context["case_id"]}'
+    return (f'需求清楚后，在查改文件、跑命令或派子 Agent 前，用 1~3 句大白话说清目标和分步做法，拒绝长篇大论。'
+            f'直接办理或接棒时先执行 `{cmd} --kind plan --text "简短思路"`，入队即继续，不等回复。'
+            '同一事项只发一次。要升级则在 escalate.triage_summary 写这几句话，桥自动代发。'
+            f'遇到锁阻塞、意外报错、预计超时或棘手难题，用 `{cmd} --kind blocker --text "卡在哪里，接下来怎么做"` 主动报信。'
+            '这两种同步只回主人私聊。10 秒内可纯文本完成或立即 ASK 可省略握手。重大分叉需要主人决定时才 ASK 停等。'
+            '仅用 case-note 发上述同步，严禁自行用 wecom-cli/send 发普通“已收到”或重复发最终结果。')
+
+
+def _common_header(work, context, *, include_clarifications=True, group_fast=False):
     manifest = context['manifest']
     anchor = next(m for m in manifest['members'] if m['msgid'] == manifest['anchor_msgid'])
     batch = manifest.get('batch') or {}
@@ -323,6 +337,7 @@ def _common_header(work, context, *, include_clarifications=True):
         '## 主人原始请求',
         goal,
     ]
+    lines.append(_case_note_instruction(context, group_fast))
     ref_agents = manifest.get('referenced_agents') or []
     if ref_agents:
         import agent_relay
@@ -397,7 +412,7 @@ def build_group_qa_prompt(work, context, qa_model, escalation_model, strict=True
     esc_p = (escalation_model or {}).get('provider', 'antigravity')
     esc_m = (escalation_model or {}).get('model', 'gemini-4-neon')
     esc_e = (escalation_model or {}).get('effort', 'high')
-    body = f'''{_common_header(work, context)}
+    body = f'''{_common_header(work, context, group_fast=True)}
 
 ## 你的角色：群内快速问答助手（{qa_p} / {qa_m} {qa_e} · 快答精简模式）
 本任务来自群内提问或群友问题代查，核心目标是**快查快答、极致言简意赅**：
@@ -431,7 +446,7 @@ def build_triage_prompt(work, context, escalation_model, strict=True):
 2. **第二步：复杂度与适配性判定（仅在需求清晰时进入）**
    - **留在轻槽**：纯研究、方案讨论、问答、资料查询、轻文档读写、外部工具/脚本/插件修改（例如 radar 插件、肥鱼桥等非游戏主工程修改）。直接完成并返回 `"action": "COMPLETED"`。这类任务如仅需高阶模型，可返回 `"action": "ESCALATE", "workload_tier": "light"`，继续使用轻槽。
    - **迁移至重槽**：涉及游戏主工程代码或资产修改、多 Agent 协同讨论、大批量内容锁或资产批处理、视频录制与剪辑，或同等复杂度的工作。在执行这些操作前返回 `"action": "ESCALATE", "workload_tier": "heavy"`。省略分级时按重任务处理。桥接程序释放轻槽，等重槽有空位后接力执行。
-   - 升级目标为 `{esc_p} / {esc_m} ({esc_e})`。在 `escalate.triage_summary` 中写明初步发现、已核实文件和建议路由。需要多 Agent 协同时设置 `escalate.multi_agent` 为 `true`。
+   - 升级目标为 `{esc_p} / {esc_m} ({esc_e})`。在 `escalate.triage_summary` 中简述目标与做法。需要多 Agent 协同时设置 `escalate.multi_agent` 为 `true`。
 {PROTOCOL_FOOTER}
 '''
     return body
@@ -494,7 +509,10 @@ def build_explicit_passthrough_prompt(work, context, model_choice, strict=True):
 - 完整业务任务书文件：`{inner_file}`
 - 工作目录：`{work}`
 
-## 你唯一允许执行的 3 个步骤（绝对不要自己解答业务、不要改写任何业务文件）：
+主人目标：{(context['manifest'].get('batch') or {}).get('confirmed_request') or next(m.get('direct', '') for m in context['manifest']['members'] if m['msgid'] == context['manifest']['anchor_msgid'])}
+{_case_note_instruction(context)}
+
+## 转发步骤（绝对不要自己解答业务、不要改写任何业务文件）：
 1. 调用 `orchestrator_capabilities`，核实 `providerInstanceId="{target_provider}"`、`model="{target_model}"` 以及 `options={json.dumps(target_options, ensure_ascii=False)}` 当前确实可用。
    - 如果该模型或任意选项不可用 -> 严禁静默降级或替换！直接返回 `"action": "BLOCK"`，在 `reason` 中说明精确缺失项。
 2. 立即调用 `delegate_task`：
@@ -511,7 +529,7 @@ def build_explicit_passthrough_prompt(work, context, model_choice, strict=True):
     return body
 
 
-def build_clarification_resume_prompt(work, context, qid, answer_text, explicit_passthrough=None, *, allow_escalate=True):
+def build_clarification_resume_prompt(work, context, qid, answer_text, explicit_passthrough=None, *, allow_escalate=True, group_fast=False):
     manifest = context.get('manifest') or {}
     pending_group = (
         (manifest.get('group_target_resolution') or {}).get('status') == 'pending_model_selection'
@@ -524,6 +542,7 @@ def build_clarification_resume_prompt(work, context, qid, answer_text, explicit_
         '## 主人真实答复正文',
         answer_text,
         '',
+        _case_note_instruction(context, group_fast),
         '请结合此前上下文与主人本次明确答复继续办理：',
         '1. 检查 `task-control.json` 是否有新的【追加】或【取消】；',
         '2. 如果仍有新的重大歧义或矛盾，可以再次返回 `"action": "ASK"` 进行下一轮追问；',
@@ -704,7 +723,7 @@ def parse_t3_response(raw_reply, workspace=None, *, waiting_for_answer=False):
                 'model': esc.get('model') or 'gemini-4-neon',
                 'effort': esc.get('effort') or 'xhigh',
                 'multi_agent': bool(esc.get('multi_agent')),
-                'triage_summary': str(esc.get('triage_summary') or data.get('reason') or ''),
+                'triage_summary': str(esc.get('triage_summary') or esc.get('plan_summary') or data.get('plan_summary') or data.get('reason') or ''),
             },
             'used_models': data.get('used_models') or [],
             'raw_clean': _strip_envelope(raw_reply),

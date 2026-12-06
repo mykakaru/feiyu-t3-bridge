@@ -1027,6 +1027,10 @@ def _handle_outcome(root, msgid, lease, job, context, work, res, *, allow_escala
                 return False
             conn.execute('INSERT INTO expiry_native.log(at,msgid,kind,detail) VALUES(?,?,?,?)',
                          (stamp(), msgid, 't3_escalated', f'from={thread_id} to={esc_provider}/{esc_model}({esc_effort})'))
+            import chat_feedback
+            summary = (esc_info.get('triage_summary') or '').strip()
+            plan_queued = bool(summary and context['manifest'].get('return_route') != 'quiet' and
+                               chat_feedback.queue_plan_handshake(conn, root, msgid, summary))
             if heavy:
                 conn.execute(
                     "UPDATE lanes SET state='heavy_queued', detail=?, changed=? WHERE case_id=? AND target='local' "
@@ -1035,6 +1039,8 @@ def _handle_outcome(root, msgid, lease, job, context, work, res, *, allow_escala
                 )
             else:
                 fresh_job = conn.execute('SELECT * FROM expiry_native.t3_jobs WHERE msgid=?', (msgid,)).fetchone()
+        if plan_queued:
+            chat_feedback.changed.set()
         if heavy:
             if stop_mailbox is None:
                 # Recovery callers have no worker finally block to signal the queue.
@@ -1228,6 +1234,7 @@ def run_job(root, msgid, lease=None):
             prompt = ambiguity_gate.build_clarification_resume_prompt(
                 work, context, job['clarification_qid'], answer_text,
                 explicit_passthrough=explicit_passthrough, allow_escalate=allow_escalate,
+                group_fast=job['route_kind'] == 'group_qa_fast',
             )
             _atomic(work / f'resume-{job["clarification_qid"]}.txt', prompt)
             res = t3_client.send_message(root, job['t3_thread_id'], prompt, wait=True)

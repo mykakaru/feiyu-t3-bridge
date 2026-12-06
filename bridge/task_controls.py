@@ -15,7 +15,7 @@ from identity import resolve
 PREFIX = re.compile(r'^(?:[@＠]大肥鱼[\s\u2005\u200b]*)?', re.I)
 COMMAND = re.compile(r'^【(追加(?:任务)?|取消(?:任务)?|确认追加|确认取消)】\s*(\S+)(?:\s+([\s\S]+))?$')
 RESERVED = re.compile(r'^【(?:追加(?:任务)?|取消任务|确认追加|确认取消)】|^【取消】\s*\S')
-RECEIPT_QUOTE = re.compile(r'^(?:已收到(?:确认)?|已收齐)〔([0-9a-f]{7})〕', re.I)
+RECEIPT_QUOTE = re.compile(r'^(?:已收到(?:确认)?|已收齐|思路同步|卡点同步)〔([0-9a-f]{7})〕', re.I)
 CLARIFY_CARD_QUOTE = re.compile(r'^(?:需要确认|断点确认|追问)〔([0-9a-f]{7})〕', re.I)
 OTHER_COMMAND = re.compile(
     r'^(?:【(?:看状态|看额度|开始收集|收集|合并|合并处理|合批|开始合并|批量开始|合并开始|开始|收尾|结束|提交|完成|ok|要求|取消收集|'

@@ -64,7 +64,7 @@ AGENT_FOOTER_LINE_RE = re.compile(
 # Never hijack Feiyu task receipts, clarification cards, group drafts, or colleague pushes.
 FEIYU_CARD_QUOTE_RE = re.compile(
     r'^(?:Windows 接手 · [^\n]*\n)?'
-    r'(?:(?:(?:追加|补发)?办理结果|已收到(?:确认)?|已收齐|正在收集|需要确认|断点确认|追问|提醒[：:]\s*事项|事项|已授权|进展通报)〔[0-9a-f]{7}〕'
+    r'(?:(?:(?:追加|补发)?办理结果|已收到(?:确认)?|已收齐|正在收集|需要确认|断点确认|追问|提醒[：:]\s*事项|事项|已授权|进展通报|思路同步|卡点同步)〔[0-9a-f]{7}〕'
     r'|【(?:待确认群答复|群友提问待处理)\s*·)',
     re.I,
 )

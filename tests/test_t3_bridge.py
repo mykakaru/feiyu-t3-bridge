@@ -2137,6 +2137,226 @@ class FeiyuT3BridgeTests(unittest.TestCase):
             self.assertEqual(resolved_env.get('T3CODE_CLI_PATH'), str(fake_cmd))
 
 
+    def note_case(self, mid='note-task', channel='feiyu', group=False):
+        self.drop_msg(mid, '@大肥鱼 核对动画版本' if group else '核对动画版本',
+                      bot_channel=channel, chattype='group' if group else 'single',
+                      chat='wrk-note-origin' if group else None)
+        work.reconcile(self.root)
+        cid = work.key(mid)
+        t3_dispatch.update_state(self.root, cid, 'running', t3_thread_id='thread-note')
+        self.progress_clock()
+        return cid
+
+    def note(self, cid, kind, text):
+        with work.db(self.root, True) as c:
+            return chat_feedback.queue_case_note(c, self.root, cid, kind, text)
+
+    def test_case_note_cli_cross_process_wakeup_and_idempotence(self):
+        import os
+        import subprocess
+        import sys
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Thread
+
+        cid = self.note_case()
+        t3_dispatch.update_state(self.root, cid, 'running', t3_triage_thread_id='thread-entry')
+        env = dict(os.environ, T3CODE_THREAD_ID='thread-entry')
+        cli = [sys.executable, str(Path(chat_feedback.__file__).with_name('bridge_control.py')),
+               'case-note', '--root', str(self.root), '--kind', 'plan']
+        send_event, sleeping, stop = Event(), Event(), Event()
+        sends = []
+        def call(args):
+            result = self.progress_cli(sends, args)
+            if sends:
+                send_event.set()
+            return result
+        original_wait = chat_feedback.changed.wait
+        def wait(seconds):
+            if seconds > 5:
+                sleeping.set()
+            return original_wait(seconds)
+        with patch.object(chat_feedback.changed, 'wait', side_effect=wait):
+            worker = Thread(target=chat_feedback.serve, args=(stop, self.root), kwargs={'call': call})
+            worker.start()
+            try:
+                self.assertTrue(sleeping.wait(5))
+                def run(args):
+                    proc = subprocess.run(cli + args, env=env, input='先检查版本，再核对来源。',
+                                          capture_output=True, encoding='utf-8', timeout=8, check=True)
+                    return json.loads(proc.stdout)
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    results = list(pool.map(run, (['--stdin'], ['--thread-id', 'thread-note', '--stdin'])))
+                self.assertEqual(sorted(r['queued'] for r in results), [False, True])
+                self.assertEqual({r['case_id'] for r in results}, {cid})
+                self.assertTrue(send_event.wait(4), 'independent CLI did not wake the idle sender')
+            finally:
+                stop.set()
+                chat_feedback.changed.set()
+                worker.join(6)
+        self.assertFalse(worker.is_alive())
+        send, = sends
+        self.assertEqual(send['chat_id'], CLI_OWNER)
+        self.assertEqual(send['markdown']['content'], f'思路同步〔{cid[-7:]}〕：先检查版本，再核对来源。\n会话ID：thread-note')
+
+    def test_case_note_group_escalation_is_private_and_deduplicated(self):
+        cid = self.note_case(group=True)
+        job = self.t3_job(cid)
+        self.assertEqual(job['route_kind'], 'group_qa_fast')
+        self.assertFalse(self.note(cid, 'plan', '普通群快答'))
+        self.assertFalse(self.note(cid, 'blocker', '普通群快答'))
+        context = json.loads(job['context_json'])
+        folder = self.tasks_root / cid
+        folder.mkdir(exist_ok=True)
+        result = {'exit_code': 0, 'thread_id': 'thread-entry', 'reply': ambiguity_gate.JSON_START +
+                  json.dumps({'action': 'ESCALATE', 'escalate': {'plan_summary': '先查版本，再核对来源。'}}) +
+                  ambiguity_gate.JSON_END}
+        with patch.object(t3_dispatch, '_fetch_link', return_value=''), patch.object(t3_dispatch, '_try_archive_triage'):
+            self.assertTrue(t3_dispatch._handle_outcome(self.root, cid, job['lease'], job, context, folder, result))
+        self.assertFalse(self.note(cid, 'plan', '接棒重复'))
+        self.assertTrue(self.note(cid, 'blocker', '源文件上锁，先查历史。'))
+        self.assertFalse(self.note(cid, 'blocker', '源文件上锁，先查历史。'))
+        self.assertTrue(self.note(cid, 'blocker', '锁已释放，重新核对。'))
+        sends = []
+        while chat_feedback.deliver_one(self.root, lambda args: self.progress_cli(sends, args)):
+            pass
+        self.assertEqual([s['chat_id'] for s in sends], [CLI_OWNER] * 3)
+        bodies = [s['markdown']['content'] for s in sends]
+        self.assertIn('先查版本，再核对来源。', bodies[0])
+        self.assertIn('会话ID：thread-entry', bodies[0])
+        self.assertTrue(all(s.startswith('卡点同步') for s in bodies[1:]))
+
+    def test_case_note_private_bot_and_quote_binding(self):
+        import agent_relay
+        import private_bot_control
+        import task_controls
+
+        cid = self.note_case(channel='private_bot')
+        self.assertTrue(self.note(cid, 'blocker', '素材上锁，我先查版本。'))
+        with patch.object(private_bot_control, 'status', return_value={'authenticated': True}), \
+             patch.object(private_bot_control, 'send_markdown', return_value={'success': True}) as send:
+            self.assertTrue(chat_feedback.deliver_one(self.root, lambda args: self.fail(str(args))))
+        _, target, body = send.call_args.args
+        self.assertEqual(target, CLI_OWNER)
+        self.assertEqual(task_controls.quoted_receipt_tag([body]), cid[-7:])
+        self.assertTrue(agent_relay.FEIYU_CARD_QUOTE_RE.match(body))
+
+    def test_case_note_skips_quiet_terminal_and_final_states(self):
+        cid = self.note_case()
+        ctx = json.loads(self.t3_job(cid)['context_json'])
+        ctx['manifest']['return_route'] = 'quiet'
+        with t3_dispatch.db(self.root) as c:
+            c.execute('UPDATE t3_jobs SET context_json=? WHERE msgid=?', (json.dumps(ctx), cid))
+        self.assertFalse(self.note(cid, 'blocker', '静默'))
+        ctx['manifest']['return_route'] = 'original'
+        with t3_dispatch.db(self.root) as c:
+            c.execute('UPDATE t3_jobs SET context_json=? WHERE msgid=?', (json.dumps(ctx), cid))
+        for state in ('completed', 'cancelled', 'expired', 'failed', 'blocked'):
+            t3_dispatch.update_state(self.root, cid, state)
+            self.assertFalse(self.note(cid, 'plan', state))
+        t3_dispatch.update_state(self.root, cid, 'running')
+        for phase in ('final', 'append_final:round2', group_replies.PHASE):
+            for state in ('ready', 'sending', 'accepted'):
+                with work.db(self.root, True) as c:
+                    c.execute('INSERT OR REPLACE INTO chat_receipts(case_id,phase,state,due) VALUES(?,?,?,?)',
+                              (cid, phase, state, time.time()))
+                self.assertFalse(self.note(cid, 'blocker', phase + state))
+            with work.db(self.root, True) as c:
+                c.execute('DELETE FROM chat_receipts WHERE case_id=? AND phase=?', (cid, phase))
+
+    def test_case_note_final_wins_during_preflight(self):
+        cid = self.note_case()
+        self.assertTrue(self.note(cid, 'plan', '先查版本。'))
+        self.assertTrue(self.note(cid, 'blocker', '等待锁释放。'))
+        sends = []
+        def complete(args):
+            self.assertEqual(args, ['identity', 'whoami'])
+            with work.db(self.root, True) as c:
+                c.execute("UPDATE chat_receipts SET state='ready',body='已完成',due=0 WHERE case_id=? AND phase='final'", (cid,))
+            return self.progress_cli(sends, args)
+        self.assertTrue(chat_feedback.deliver_one(self.root, complete))
+        self.assertTrue(chat_feedback.deliver_one(self.root, lambda args: self.progress_cli(sends, args)))
+        self.assertFalse(chat_feedback.deliver_one(self.root, lambda args: self.fail(str(args))))
+        self.assertEqual([s['markdown']['content'] for s in sends], ['已完成'])
+        with work.db(self.root) as c:
+            rows = c.execute("SELECT state FROM chat_receipts WHERE phase='plan_handshake' OR phase GLOB 'case_note:*'").fetchall()
+        self.assertEqual([r[0] for r in rows], ['disabled'] * 2)
+
+    def test_case_note_prompts_fast_quiet_explicit_and_resume(self):
+        cid = self.note_case()
+        ctx = json.loads(self.t3_job(cid)['context_json'])
+        spec = {'provider': 'codex', 'model': 'test-model'}
+        def prompts():
+            return (ambiguity_gate.build_triage_prompt(self.root, ctx, spec),
+                    ambiguity_gate.build_escalated_prompt(self.root, ctx, {}),
+                    ambiguity_gate.build_explicit_direct_prompt(self.root, ctx, spec),
+                    ambiguity_gate.build_explicit_passthrough_prompt(self.root, ctx, spec),
+                    (self.root / 'specialist-task.md').read_text(encoding='utf-8'),
+                    ambiguity_gate.build_clarification_resume_prompt(self.root, ctx, 'Q-test', '继续'))
+        for prompt in prompts():
+            for phrase in ('1~3 句', '不等回复', '--kind plan', '--kind blocker', '10 秒', '严禁自行用 wecom-cli/send'):
+                self.assertIn(phrase, prompt)
+        fast = ambiguity_gate.build_group_qa_prompt(self.root, ctx, spec, spec)
+        self.assertNotIn('--kind plan', fast)
+        self.assertIn('3~6 行', fast)
+        self.assertIn('主人大肥鱼私聊', fast)
+        self.assertNotIn('--kind plan', ambiguity_gate.build_clarification_resume_prompt(
+            self.root, ctx, 'Q-test', '继续', group_fast=True))
+        ctx['manifest']['return_route'] = 'quiet'
+        for prompt in prompts():
+            self.assertNotIn('case-note', prompt)
+
+
+    def test_case_note_other_case_can_report_during_slow_final(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        slow = self.note_case('slow-final')
+        active = self.note_case('other-task')
+        started, finish = Event(), Event()
+        sends = []
+        with work.db(self.root, True) as c:
+            c.execute("UPDATE chat_receipts SET state='ready',due=0,body='最终结果' WHERE case_id=? AND phase='final'", (slow,))
+        def slow_call(args):
+            if args[:2] == ['message', 'aibot']:
+                started.set()
+                self.assertTrue(finish.wait(5))
+            return self.progress_cli(sends, args)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            final = pool.submit(chat_feedback.deliver_one, self.root, slow_call, first_only=False)
+            try:
+                self.assertTrue(started.wait(4))
+                self.assertTrue(self.note(active, 'blocker', '我在核对素材。'))
+                self.assertTrue(chat_feedback.deliver_one(self.root, lambda args: self.progress_cli(sends, args), first_only=True))
+            finally:
+                finish.set()
+            self.assertTrue(final.result(5))
+        self.assertEqual([s['markdown']['content'].split('〔')[0] for s in sends], ['卡点同步', '最终结果'])
+
+    def test_case_note_inflight_precedes_own_final(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        cid = self.note_case()
+        self.assertTrue(self.note(cid, 'plan', '先查版本。'))
+        started, finish = Event(), Event()
+        sends = []
+        def slow_note(args):
+            if args[:2] == ['message', 'aibot']:
+                started.set()
+                self.assertTrue(finish.wait(5))
+            return self.progress_cli(sends, args)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            note = pool.submit(chat_feedback.deliver_one, self.root, slow_note, first_only=True)
+            try:
+                self.assertTrue(started.wait(4))
+                with work.db(self.root, True) as c:
+                    c.execute("UPDATE chat_receipts SET state='ready',due=0,body='最终结果' WHERE case_id=? AND phase='final'", (cid,))
+                self.assertFalse(chat_feedback.deliver_one(self.root, lambda args: self.fail(str(args)), first_only=False))
+            finally:
+                finish.set()
+            self.assertTrue(note.result(5))
+        self.assertTrue(chat_feedback.deliver_one(self.root, lambda args: self.progress_cli(sends, args), first_only=False))
+        self.assertEqual([s['markdown']['content'].split('〔')[0] for s in sends], ['思路同步', '最终结果'])
+
+
     def progress_clock(self):
         now = int(time.time())
         with t3_dispatch.db(self.root) as c:

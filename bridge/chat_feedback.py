@@ -77,7 +77,7 @@ def enroll(c, root, cid, item, epoch):
                   [(cid,'first','ready',epoch),(cid,'final','waiting',epoch)])
 
 def managed(c,cid):
-    return bool(c.execute("SELECT 1 FROM chat_receipts WHERE case_id=? AND phase NOT GLOB 'progress:*' AND phase NOT GLOB 'group_review_alert:*' AND phase NOT IN (?,?,?,?,?,?,?) LIMIT 1",
+    return bool(c.execute("SELECT 1 FROM chat_receipts WHERE case_id=? AND phase NOT GLOB 'progress:*' AND phase <> 'plan_handshake' AND phase NOT GLOB 'case_note:*' AND phase NOT GLOB 'group_review_alert:*' AND phase NOT IN (?,?,?,?,?,?,?) LIMIT 1",
         (cid,group_replies.PHASE,group_replies.FIRST,replies.INTAKE,replies.RESOLVED,flow.ACK,*flow.REVIEW_NOTICES)).fetchone())
 
 def verified_owner(root,case):
@@ -276,6 +276,66 @@ def _progress_job(c, root, cid):
     if not _progress_jobs_available(c, root):
         return None
     return c.execute('SELECT * FROM expiry_native.t3_jobs WHERE msgid=?', (cid,)).fetchone()
+
+
+CASE_NOTE_TERMINAL = ('completed', 'cancelled', 'expired', 'failed', 'blocked')
+
+
+def _case_note_channel(c, root, case, job):
+    if (not case or not job or case['category'] != 'work' or case['mode'] != 't3'
+            or job['state'] in CASE_NOTE_TERMINAL or job['route_kind'] == 'group_qa_fast'
+            or not enabled(root)):
+        return None
+    cid = case['id']
+    planned = flow.route(c, cid)
+    try:
+        manifest = json.loads(job['context_json'])['manifest']
+    except (TypeError, ValueError, KeyError):
+        return None
+    if not isinstance(manifest, dict):
+        return None
+    if manifest.get('return_route') == 'quiet' or (planned and planned['destination'] == 'quiet'):
+        return None
+    if c.execute("""SELECT 1 FROM observations WHERE case_id=? AND source='owner_requested_no_replay'
+        UNION ALL SELECT 1 FROM chat_receipts WHERE case_id=?
+          AND (phase IN ('final', ?) OR phase GLOB 'append_final:*')
+          AND state IN ('ready','sending','accepted','done','file_incomplete','unknown') LIMIT 1""",
+                 (cid, cid, group_replies.PHASE)).fetchone():
+        return None
+    if planned and planned['origin_kind'] == 'group':
+        if group_replies.owner_mention(root, group_replies.original(c, cid, case['chat'])):
+            return 'feiyu'
+    elif verified_owner(root, case):
+        return 'private_bot' if case['bot_channel'] == 'private_bot' else 'feiyu'
+    return None
+
+
+def queue_case_note(c, root, cid, kind, text):
+    """Caller holds the business write transaction. A committed row is the wakeup source."""
+    if kind not in ('plan', 'blocker'):
+        raise ValueError('unknown_note_kind')
+    text = ' '.join(text.split())
+    if not text:
+        raise ValueError('empty_case_note')
+    case = c.execute('SELECT * FROM cases WHERE id=?', (cid,)).fetchone()
+    if not case:
+        raise ValueError('unknown_case')
+    job = _progress_job(c, root, cid)
+    if not _case_note_channel(c, root, case, job):
+        return False
+    phase = 'plan_handshake' if kind == 'plan' else 'case_note:blocker:' + sha256(text.encode()).hexdigest()
+    heading = '思路同步' if kind == 'plan' else '卡点同步'
+    brief = text if len(text) <= 240 else text[:239].rstrip() + '…'
+    body = f'{heading}〔{cid[-7:]}〕：{brief}'
+    tid = job['t3_thread_id'] or job['t3_triage_thread_id']
+    if tid:
+        body += f'\n会话ID：{tid}'
+    return bool(c.execute("""INSERT OR IGNORE INTO chat_receipts(case_id,phase,state,due,body)
+        VALUES(?,?,'ready',?,?)""", (cid, phase, time.time(), body)).rowcount)
+
+
+def queue_plan_handshake(c, root, cid, text):
+    return queue_case_note(c, root, cid, 'plan', text)
 
 
 def _progress_channel(c, root, case, job):
@@ -773,24 +833,33 @@ def deliver_one(root, call, visible_group=None, reply_authorized=None, *, first_
         phases=(flow.ACK,'first','colleague_push',group_replies.FIRST,replies.INTAKE,*flow.REVIEW_NOTICES)
         slots=','.join('?' for _ in phases)
         # Two independent workers keep a slow final from blocking another intake.
-        first_filter='' if first_only is None else f" AND r.phase {'IN' if first_only else 'NOT IN'} ({slots})"
+        # The intake worker polls SQLite every 250 ms, including notes from a separate CLI.
+        # This also lets notes on other cases pass a slow final upload.
+        intake_filter = f"(r.phase IN ({slots}) OR r.phase='plan_handshake' OR r.phase GLOB 'case_note:*')"
+        first_filter = '' if first_only is None else (' AND ' if first_only else ' AND NOT ') + intake_filter
         row=c.execute(f"""SELECT c.*,r.phase,r.attempts,r.preflights,r.body FROM chat_receipts r JOIN cases c ON c.id=r.case_id
           WHERE r.state='ready' AND r.due<=? AND NOT (r.phase IN (?,?) AND EXISTS
           (SELECT 1 FROM chat_receipts i WHERE i.case_id=c.id AND i.phase IN (?,?,?) AND i.state='sending'))
           AND NOT EXISTS (SELECT 1 FROM chat_receipts i WHERE i.case_id=c.id
-            AND i.phase GLOB 'progress:*' AND i.state='sending')
+            AND (i.phase GLOB 'progress:*' OR i.phase='plan_handshake' OR i.phase GLOB 'case_note:*') AND i.state='sending')
           AND NOT (r.phase IN (?,?,?) AND EXISTS (SELECT 1 FROM chat_receipts i WHERE
              i.case_id=c.id AND i.phase IN (?,?,?) AND i.state IN ('ready','sending')))
-           {first_filter} ORDER BY r.phase NOT IN ({slots}),r.phase GLOB 'progress:*',r.phase='final',r.due LIMIT 1""",
+           {first_filter} ORDER BY r.phase NOT IN ({slots}),r.phase GLOB 'progress:*',(r.phase='plan_handshake' OR r.phase GLOB 'case_note:*'),r.phase='final',r.due LIMIT 1""",
           (now,group_replies.PHASE,replies.RESOLVED,group_replies.FIRST,replies.INTAKE,group_replies.PHASE,
             group_replies.PHASE,replies.RESOLVED,'final',flow.ACK,'first',flow.REVIEW_AUTHORIZED,
             *(phases if first_only is not None else ()),*phases)).fetchone()
         if not row:return False
         cid,phase=row['id'],row['phase']
         bot_channel=(row['bot_channel'] if 'bot_channel' in row.keys() and row['bot_channel'] else 'feiyu')
+        is_final = phase in ('final', group_replies.PHASE) or phase.startswith('append_final:')
+        if is_final:
+            c.execute("""UPDATE chat_receipts SET state='disabled',finished=?,detail='case_note_inactive'
+                WHERE case_id=? AND (phase='plan_handshake' OR phase GLOB 'case_note:*')
+                AND state IN ('ready','waiting')""", (now, cid))
         desktop = owner_review.adoption(c, cid)
         expired=pending_expiry.expired(c,root,cid)
-        if expired and phase!=flow.EXPIRED:return True
+        is_case_note = phase == 'plan_handshake' or phase.startswith('case_note:')
+        if expired and phase!=flow.EXPIRED and not is_case_note:return True
         if phase==flow.EXPIRED and not expired:return False
         label=cid[-7:]
         planned=flow.route(c,cid)
@@ -818,7 +887,15 @@ def deliver_one(root, call, visible_group=None, reply_authorized=None, *, first_
         private_override=flow.owner_private(c,root,row)
         if phase==flow.EXPIRED:group=bool(planned and planned['origin_kind']=='group' and not private_override)
         relay_draft=None
-        if is_progress:
+        if is_case_note:
+            group = False
+            bot_channel = _case_note_channel(c, root, row, _progress_job(c, root, cid))
+            if not bot_channel:
+                c.execute("UPDATE chat_receipts SET state='disabled',finished=?,detail='case_note_inactive' "
+                          "WHERE case_id=? AND phase=? AND state='ready'", (now, cid, phase))
+                return True
+            text = row['body']
+        elif is_progress:
             config = t3_client.load_config(root)
             channel = _progress_channel(c, root, row, _progress_job(c, root, cid)) if _progress_interval(config) > 0 else None
             if not channel:
@@ -968,7 +1045,7 @@ def deliver_one(root, call, visible_group=None, reply_authorized=None, *, first_
                 if is_group_relay and relay_draft:
                     c.execute("UPDATE group_drafts SET state='rejected',updated_at=?,detail=? WHERE draft_id=?",(now,error,relay_draft['draft_id']))
             return True
-    elif not (is_colleague_push or is_progress or is_group_private_clarify or is_group_review_alert) and (not enabled(root) or not (private_override or verified_owner(root,row))):
+    elif not (is_case_note or is_colleague_push or is_progress or is_group_private_clarify or is_group_review_alert) and (not enabled(root) or not (private_override or verified_owner(root,row))):
         with db(root,True) as c:c.execute("UPDATE chat_receipts SET state='disabled',finished=? WHERE case_id=? AND state IN ('ready','waiting')",(now,cid))
         return True
     elif (is_colleague_push or is_group_private_clarify or is_group_review_alert) and not enabled(root):
@@ -1007,8 +1084,16 @@ def deliver_one(root, call, visible_group=None, reply_authorized=None, *, first_
                               (cid,f'relay_ack:{relay_draft["draft_id"]}',time.time(),f'未能发送到【{relay_draft["target_chat_name"]}】（大肥鱼未验证到该群会话：{reason}）。'))
         return True
     with db(root,True) as c:
-        if pending_expiry.expired(c,root,cid) and phase!=flow.EXPIRED:return True
-        if is_progress:
+        if pending_expiry.expired(c,root,cid) and phase!=flow.EXPIRED and not is_case_note:return True
+        if is_case_note:
+            case = c.execute('SELECT * FROM cases WHERE id=?', (cid,)).fetchone()
+            channel = _case_note_channel(c, root, case, _progress_job(c, root, cid))
+            if channel != bot_channel or case['chat'] != row['chat']:
+                c.execute("UPDATE chat_receipts SET state='disabled',finished=?,detail='case_note_inactive' "
+                          "WHERE case_id=? AND phase=? AND state='ready'", (time.time(), cid, phase))
+                return True
+            error = None
+        elif is_progress:
             from t3_dispatch import _parse_iso_epoch
 
             config = t3_client.load_config(root)
@@ -1048,13 +1133,16 @@ def deliver_one(root, call, visible_group=None, reply_authorized=None, *, first_
             c.execute("UPDATE chat_receipts SET state='disabled',detail='retry_binding_changed' WHERE case_id=? AND phase=? AND state='ready'",(cid,phase))
             flow.alert(c,cid,phase,'retry_binding_changed')
             return True
+        if is_final and c.execute("""SELECT 1 FROM chat_receipts WHERE case_id=? AND state='sending'
+                AND (phase='plan_handshake' OR phase GLOB 'case_note:*')""", (cid,)).fetchone():
+            return False
         started=time.time()
         acquired=c.execute("""UPDATE chat_receipts SET state='sending',attempts=attempts+1,started=? WHERE case_id=? AND phase=?
             AND state='ready' AND due<=? AND attempts=? AND preflights=?""",(started,cid,phase,started,row['attempts'],row['preflights'])).rowcount
         if acquired:
             if is_progress and text != row['body']:
                 c.execute('UPDATE chat_receipts SET body=? WHERE case_id=? AND phase=?', (text, cid, phase))
-            if phase in ('final', group_replies.PHASE) or phase.startswith('append_final:'):
+            if is_final:
                 # A final send closes outstanding progress before any network I/O.
                 c.execute("""UPDATE chat_receipts SET state='disabled', finished=?, detail='progress_no_longer_eligible'
                     WHERE case_id=? AND phase GLOB 'progress:*' AND state IN ('ready','waiting')""", (started, cid))

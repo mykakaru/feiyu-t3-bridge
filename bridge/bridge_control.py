@@ -186,7 +186,7 @@ def _ask_owner(root, thread_id, text, *, title='', chatid='', dry_run=False, opt
 def main():
     if sys.stdout is not None:sys.stdout.reconfigure(encoding='utf-8')
     p=argparse.ArgumentParser()
-    p.add_argument('action',choices=['start','status','read','stop','worker','send','ask'])
+    p.add_argument('action',choices=['start','status','read','stop','worker','send','ask','case-note'])
     p.add_argument('--limit',type=int,default=10)
     p.add_argument('--root',default=str(ROOT))
     p.add_argument('--chatid',default='')
@@ -200,7 +200,37 @@ def main():
     p.add_argument('--option', action='append', default=[], metavar='LABEL')
     p.add_argument('--title',default='')
     p.add_argument('--dry-run',action='store_true')
+    p.add_argument('--case-id', default='')
+    p.add_argument('--kind', choices=('plan', 'blocker'))
     args=p.parse_args()
+    if args.action == 'case-note':
+        import agent_relay
+        import chat_feedback
+        root = Path(args.root)
+        if not args.kind or sum(map(bool, (args.text, args.text_file, args.stdin))) != 1:
+            p.error('case-note requires --kind and exactly one of --text, --text-file or --stdin')
+        text = agent_relay.read_cli_text(args)
+        cid = args.case_id
+        with chat_feedback.db(root, True) as c:
+            if not cid:
+                tid = agent_relay.resolve_thread_id(args.thread_id)
+                if not tid or not chat_feedback._progress_jobs_available(c, root):
+                    p.error('case-note requires a case ID or an active T3 thread')
+                slots = ','.join('?' for _ in chat_feedback.CASE_NOTE_TERMINAL)
+                matches = c.execute(f"""SELECT msgid FROM expiry_native.t3_jobs
+                    WHERE (t3_thread_id=? OR t3_triage_thread_id=?)
+                    AND state NOT IN ({slots}) LIMIT 2""", (tid, tid, *chat_feedback.CASE_NOTE_TERMINAL)).fetchall()
+                if len(matches) != 1:
+                    p.error('thread does not identify exactly one active case')
+                cid = matches[0][0]
+            try:
+                queued = chat_feedback.queue_case_note(c, root, cid, args.kind, text)
+            except ValueError as exc:
+                p.error(str(exc))
+        if queued:
+            chat_feedback.changed.set()
+        print(json.dumps({'case_id': cid, 'queued': queued}))
+        return 0
     if args.action in ('ask', 'send'):
         import agent_relay
         root = Path(args.root)
