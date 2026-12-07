@@ -1,14 +1,14 @@
 {
-  "version": "1.1.2",
-  "tag": "v1.1.2",
+  "version": "1.1.3",
+  "tag": "v1.1.3",
   "released_at": "2026-12-07",
   "repo": "mykakaru/feiyu-t3-bridge",
-  "title": "v1.1.2 · 超限大视频桌面发群策略升级（禁用 gpt-6.2-sol + 遍试全 Codex 原生模型）",
+  "title": "v1.1.3 · 肥鱼托盘集成白名单确定性大视频直发（0 新增常驻进程 + WinRT OCR 双门禁）",
   "highlights": [
-    "超限大视频（>19.5 MB）第 2 级桌面群发永久禁用 gpt-6.2-sol，避免跨 Agent 确认拒发。",
-    "优先使用 gpt-6.1-sol，失败或冷却时按实时能力清单依次遍试所有其余可用 Codex 原生模型。",
-    "仅在所有可用 Codex 原生模型均失败或遇全局桌面不可抗力后，再进入第 3 级拆分为 2~3 段（每段 ≤19 MB，最多 3 段）。",
-    "任务提示词改用 Path.home() 动态解析策略路径，同步更新保原画失败提示与单测覆盖。"
+    "直接挂载进现有常驻托盘 WecomBridge.exe（WinSta0\\Default），零新增桌面常驻进程，隐藏桌面内的 Agent 亦可跨桌一键触发。",
+    "新增 bridge_control.py send-desktop-video 与 desktop_video_delivery.py / desktop_wxwork_uia.ps1，零第三方 pip 依赖。",
+    "采用像素指纹 + Windows 原生 WinRT OCR 双门禁严格校验目标白名单群标题，配合 Ctrl+F 定位、CF_HDROP 剪贴板粘贴发送、发后消息区校验与剪贴板恢复。",
+    "超限大视频第 2 级升级为：Step 2A 肥鱼桥确定性直发（0 模型、0 token、~3~5 秒）→ 失败自动回退 Step 2B Codex 原生模型遍历链（禁用 gpt-6.2-sol，首选 gpt-6.1-sol）。"
   ],
-  "notes": "## 超限大视频分级交付规则调整\n\n- **永久禁用 `gpt-6.2-sol`**：不再将 `codex / gpt-6.2-sol` 派往桌面端企微发送超限大视频。\n- **首选 `gpt-6.1-sol` 并遍试全部可用 Codex 原生模型**：第 1 级 Bot 直发（≤19.5 MB）不适用或失败后，第 2 级优先委派 `codex / gpt-6.1-sol` 经桌面端原画发群；如遇拒发、失败或配额冷却，按 `orchestrator_capabilities` 实时清单依次尝试所有其余可用 Codex 原生模型（如 `gpt-6-astra` → `gpt-6.2-astra` → `gpt-6.1-terra` → `gpt-6-sol` → `gpt-6-luna` → `gpt-5.6-luna` 等）。\n- **全模型不可用后再拆段**：仅当目前所有可用 Codex 原生模型都试遍仍不管用（或遭遇锁屏、桌面持续被占用、企微离线等全局不可抗力）时，才进入第 3 级在生成/剪辑源头拆分为 2~3 段（每段 ≤19 MB，硬封顶 ≤3 段）；仍拆不出则保留本地原片并断点报备原地待命。\n\n## 工程细节\n\n- 更新 `bridge/ambiguity_gate.py`、`bridge/private_files.py` 提示与错误文案，并移除硬编码用户目录路径。\n- 补强 `tests/test_private_files.py` 单元测试，覆盖最新分级策略与禁用规则。"
+  "notes": "## 新功能与升级\n\n- **零新增常驻进程整合进 `WecomBridge.exe`**：复用常驻真实前景桌面 `WinSta0\\Default` 的托盘进程与 `Local\\XiaoaiWecomDesktopDelivery` 唤醒事件，监听 `desktop-delivery-queue/` 按需拉起短时工作子进程（跑完约 3~5 秒即退出），且保持 `WecomBridge.cs` 与旧版 `csc.exe` 三项 DLL 引用完全向后兼容。\n- **双门禁白名单确定性发视频**：针对企微桌面端自绘窗口（UIA 仅暴露顶层壳节点）的实测特征，内置 `PrintWindow` 像素指纹 + Windows 原生 WinRT OCR（`zh-Hans-CN`）双门禁精确核验当前群标题，校验不通过立即阻断不粘贴不发送；校验通过后经 `CF_HDROP` 剪贴板粘贴 + `Enter` 发送并校验消息区画面变化与弹窗关闭，结束后自动恢复原文本剪贴板。\n- **新增 CLI 入口与安全边界**：支持 `bridge_control.py send-desktop-video --file <视频> --group <白名单群>`（含 `--dry-run`、`--verify-only`、`--force-ocr`、`--timeout`），入队与执行双端重校验白名单群、视频后缀、普通文件与非符号链接，防重放并记录本地审计日志（自动加入热更新保护目录与脱敏审计）。\n- **第 2 级交付链路升级**：第 2A 级首选肥鱼桥确定性直发，仅在企微改版/界面漂移等可回退异常（`fallback_recommended=true`）时自动回退第 2B 级 Codex 原生模型遍历链（永久禁用 `gpt-6.2-sol`，优先 `gpt-6.1-sol`）；均不可用或遇锁屏/企微离线等全局不可抗力后再进入第 3 级拆段（2~3 段 ≤19 MB）。"
 }

@@ -394,8 +394,9 @@ def prepare_deliverable(path, temp_dir, *, allow_image_as_file=True, allow_lossy
         if not allow_lossy_video_compress:
             raise FileIssue(
                 f"视频《{path.name}》（{src_mb:.1f} MB）超过企微 Bot 单文件 20 MB 上限；"
-                "按保原画策略已跳过自动压制并保留本地原片：第 1 级 Bot 直发不成后，请立即委派 Codex 原生模型经本人企微整段发至【视频验收群】（严禁使用 `gpt-6.2-sol`，优先试 `gpt-6.1-sol` 并遍试所有可用 Codex 原生模型）；"
-                "直到目前所有可用 Codex 原生模型都试遍仍不管用（或遭遇锁屏/企微离线等全局不可抗力）时，再在生成端按完整段落拆为 2~3 段 ≤19 MB（最多 3 段）试 Bot；拆不出 3 段以内则暂停断点报备主人后原地待命"
+                "按保原画策略已跳过自动压制并保留本地原片：第 1 级 Bot 直发不成后，请先走第 2A 级调用 `bridge_control.py send-desktop-video --file <原片> --group AI视频验收群` 经肥鱼托盘确定性直发；"
+                "若第 2A 级失败且建议回退，则立即走第 2B 级委派 Codex 原生模型经本人企微整段发至【视频验收群】（严禁使用 `gpt-6.2-sol`，优先试 `gpt-6.1-sol` 并遍试所有可用 Codex 原生模型）；"
+                "直到第 2A/2B 均不管用（或遭遇锁屏/企微离线等全局不可抗力）时，再在生成端按完整段落拆为 2~3 段 ≤19 MB（最多 3 段）试 Bot；拆不出 3 段以内则暂停断点报备主人后原地待命"
             )
         compressed = _compress_video(path, temp_dir)
         out_mb = compressed.stat().st_size / (1024 * 1024)

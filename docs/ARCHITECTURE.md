@@ -82,9 +82,10 @@ python bridge/private_bot_control.py ask --thread-id <T3_THREAD_ID> --text-file 
 ## 六、大视频保原画策略（`private_files.py`）
 
 - 默认交付视频保留原始清晰度（`allow_lossy_video_compress=False`），不把超限原片强行压糊。
-- 超过企业微信 Bot 单文件上限（19.5 MB）时，支持两种分级策略：
-  1. 保留本地原片路径，交由受控外部渠道投递至配置的目标验收群（环境变量 `FEIYU_LARGE_VIDEO_GROUP`）；
-  2. 按完整展示段落预拆分为单段 `<= 19 MB` 的片段经 `private_bot` 交付，不拆断同一连续镜头。
+- 超过企业微信 Bot 单文件上限（19.5 MB）时，支持三级递进策略：
+  1. **Step 2A（首选，0 模型、0 新增常驻进程）**：调用 `bridge_control.py send-desktop-video --file <视频路径> --group <白名单群名>`，由已常驻 `WinSta0\Default` 的托盘 `WecomBridge.exe` 按需拉起短时子进程完成白名单校验、双门禁群标题核验（像素指纹 + Windows 原生 WinRT OCR）、`CF_HDROP` 粘贴发送及发后校验（支持 `--dry-run` / `--verify-only` / `--force-ocr`）；
+  2. **Step 2B（自动兜底）**：若 Step 2A 返回 `fallback_recommended=true`，自动回退至受控桌面 CUA 代理链投递至配置的目标验收群（环境变量 `FEIYU_LARGE_VIDEO_GROUP`）；
+  3. **Step 3**：桌面通道均不可用时，按完整展示段落预拆分为单段 `<= 19 MB`（最多 3 段）的片段经 `private_bot` 交付，不拆断同一连续镜头。
 
 ---
 

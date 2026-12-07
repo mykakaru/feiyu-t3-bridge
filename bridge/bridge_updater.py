@@ -45,6 +45,7 @@ ALLOWED_SOURCE_EXTS = {'.py', '.cjs', '.js', '.mjs', '.cs', '.ps1', '.vbs', '.md
 ALLOWED_EXACT_JSON = {'version.json', 'updates.json'}
 
 PROTECTED_FILENAMES = {
+    'desktop-title-reference.local.json',
     't3-bridge-config.json',
     'identity_mapping.json',
     'routing_settings.json',
@@ -91,6 +92,7 @@ PROTECTED_SUFFIXES = (
 PROTECTED_PREFIXES = ('deployment-',)
 
 PROTECTED_DIRS = {
+    'desktop-delivery-queue',
     'backups',
     'business-evidence',
     'business-results',

@@ -30,6 +30,8 @@ FORBIDDEN_EXTENSIONS = {
 }
 
 FORBIDDEN_FILENAMES = {
+    "desktop-delivery-history.jsonl",
+    "desktop-title-reference.local.json",
     "identity_mapping.json",
     "t3-bridge-config.json",
     "command-routing.json",
@@ -61,6 +63,8 @@ FORBIDDEN_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 def audit(root: Path = REPO_ROOT) -> list[str]:
     violations: list[str] = []
     for dirpath, dirnames, filenames in os.walk(root):
+        if "desktop-delivery-queue" in dirnames:
+            violations.append(f"[FORBIDDEN_DIR] {Path(dirpath).relative_to(root)}/desktop-delivery-queue")
         dirnames[:] = [d for d in dirnames if d not in (".git", "node_modules", "__pycache__", ".venv", ".pytest_cache")]
         for fn in filenames:
             fp = Path(dirpath) / fn

@@ -487,7 +487,7 @@ class PrivateFiles(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, patch.object(files, "_compress_video") as compress_mock:
             with self.assertRaisesRegex(
                 files.FileIssue,
-                "跳过自动压制并保留本地原片.*严禁使用 `gpt-6\\.2-sol`.*优先试 `gpt-6\\.1-sol`.*遍试所有可用 Codex 原生模型.*最多 3 段.*拆不出 3 段以内",
+                "跳过自动压制并保留本地原片.*第 2A 级.*send-desktop-video.*第 2B 级.*严禁使用 `gpt-6\\.2-sol`.*优先试 `gpt-6\\.1-sol`.*遍试所有可用 Codex 原生模型.*最多 3 段.*拆不出 3 段以内",
             ):
                 files.prepare_deliverable(big_mp4, tmp)
             compress_mock.assert_not_called()

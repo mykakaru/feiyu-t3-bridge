@@ -28,8 +28,8 @@ BRIDGE_DIR = REPO_ROOT / "bridge"
 TESTS_DIR = REPO_ROOT / "tests"
 LOCAL_REDACT = REPO_ROOT / ".sync-redact.local.json"
 
-REQUIRED_BRIDGE_FILES = ("bridge_updater.py", "version.json")
-REQUIRED_TEST_FILES = ("test_bridge_updater.py",)
+REQUIRED_BRIDGE_FILES = ("bridge_updater.py", "version.json", "desktop_video_delivery.py", "desktop_wxwork_uia.ps1")
+REQUIRED_TEST_FILES = ("test_bridge_updater.py", "test_desktop_video_delivery.py")
 
 
 def load_local_replacements() -> dict[str, str]:
@@ -67,6 +67,7 @@ def sanitize_text(text: str, local_repls: dict[str, str], wrk_map: dict[str, str
 def main() -> int:
     parser = argparse.ArgumentParser(description="Sanitize and sync active bridge files into this repository.")
     parser.add_argument("--source", required=True, help="Path to your live local bridge directory.")
+    parser.add_argument("--only", nargs="+", help="Sync only these allowlisted source filenames.")
     args = parser.parse_args()
 
     src = Path(args.source).resolve()
@@ -86,6 +87,8 @@ def main() -> int:
             if existing.is_file() and existing.name != "__init__.py"
         }
         names.update(required)
+        if args.only:
+            names.intersection_update(args.only)
         for name in sorted(names):
             live_file = src / name
             if not live_file.is_file():

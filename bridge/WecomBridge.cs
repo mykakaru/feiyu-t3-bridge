@@ -236,6 +236,34 @@ internal sealed class TrayHost : ApplicationContext
     readonly ContextMenuStrip menu=new ContextMenuStrip();
     readonly System.Windows.Forms.Timer timer=new System.Windows.Forms.Timer();
     readonly EventWaitHandle recheck;
+    readonly EventWaitHandle desktopDeliverySignal=new EventWaitHandle(false,EventResetMode.AutoReset,@"Local\XiaoaiWecomDesktopDelivery");
+    RegisteredWaitHandle desktopDeliveryWait;
+    bool desktopDeliveryBusy;
+    async void CheckDesktopDelivery()
+    {
+        if(desktopDeliveryBusy) return;
+        desktopDeliveryBusy=true;
+        try {
+            string queue=Path.Combine(Bridge.Root,"desktop-delivery-queue");
+            if(!Directory.Exists(queue) || (File.GetAttributes(queue)&FileAttributes.ReparsePoint)!=0) return;
+            string request=Directory.EnumerateFiles(queue,"*.request.json")
+                .FirstOrDefault(p=>Regex.IsMatch(Path.GetFileName(p),@"\A[a-f0-9]{32}\.request\.json\z")
+                    && (File.GetAttributes(p)&FileAttributes.ReparsePoint)==0
+                    && !File.Exists(p.Replace(".request.json",".working.json"))
+                    && !File.Exists(p.Replace(".request.json",".result.json")));
+            if(request==null) return;
+            string python=Bridge.Text(Bridge.Read("panel-runtime.json"),"python");
+            if(!Path.IsPathRooted(python) || !File.Exists(python)) throw new IOException("Python runtime unavailable");
+            string script=Path.Combine(Bridge.Root,"desktop_video_delivery.py");
+            var info=new ProcessStartInfo(python,"\""+script+"\" execute --request \""+request+"\"") {
+                WorkingDirectory=Bridge.Root,UseShellExecute=false,CreateNoWindow=true
+            };
+            using(var process=Process.Start(info)) {
+                await Task.Run((Action)process.WaitForExit);
+            }
+        } catch(Exception e) { Bridge.Note("桌面视频预检 "+e.GetType().Name); }
+        finally { desktopDeliveryBusy=false; }
+    }
     readonly Icon[] icons={FishArt.CreateIcon(Color.FromArgb(111,123,138)),FishArt.CreateIcon(Color.FromArgb(213,141,29)),FishArt.CreateIcon(Color.FromArgb(34,161,130))};
     BridgeWindow panel;
     UpdateDialog updateDialog;
@@ -295,8 +323,12 @@ internal sealed class TrayHost : ApplicationContext
         tray.MouseClick+=(s,e)=>{ if(e.Button==MouseButtons.Left) Reveal(); };
         tray.Visible=true;
         timer.Interval=1000;
+        var ui=SynchronizationContext.Current;
+        desktopDeliveryWait=ThreadPool.RegisterWaitForSingleObject(desktopDeliverySignal,
+            (state,timeout)=>ui.Post(_=>CheckDesktopDelivery(),null),null,Timeout.Infinite,false);
         timer.Tick+=async(s,e)=>{
             Tick();
+            CheckDesktopDelivery();
             bool requested=recheck.WaitOne(0) | ConsumeRecoveryRequest();
             if(requested) {
                 if(!Starting) {
@@ -450,6 +482,8 @@ internal sealed class TrayHost : ApplicationContext
     {
         if(disposing) {
             Application.Idle-=FirstIdle; timer.Dispose(); tray.Visible=false; tray.Dispose(); menu.Dispose();
+            if(desktopDeliveryWait!=null) desktopDeliveryWait.Unregister(null);
+            desktopDeliverySignal.Dispose();
             if(updateDialog!=null && !updateDialog.IsDisposed) updateDialog.Dispose();
             if(panel!=null && !panel.IsDisposed) panel.Dispose();
             foreach(var icon in icons) icon.Dispose();

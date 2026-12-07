@@ -186,7 +186,9 @@ def _ask_owner(root, thread_id, text, *, title='', chatid='', dry_run=False, opt
 def main():
     if sys.stdout is not None:sys.stdout.reconfigure(encoding='utf-8')
     p=argparse.ArgumentParser()
-    p.add_argument('action',choices=['start','status','read','stop','worker','send','ask','case-note'])
+    p.add_argument('action',choices=['start','status','read','stop','worker','send','ask','case-note','send-desktop-video'])
+    import desktop_video_delivery
+    desktop_video_delivery.options(p)
     p.add_argument('--limit',type=int,default=10)
     p.add_argument('--root',default=str(ROOT))
     p.add_argument('--chatid',default='')
@@ -203,6 +205,8 @@ def main():
     p.add_argument('--case-id', default='')
     p.add_argument('--kind', choices=('plan', 'blocker'))
     args=p.parse_args()
+    if args.action == 'send-desktop-video':
+        return desktop_video_delivery.run(Path(args.root).resolve(), args)
     if args.action == 'case-note':
         import agent_relay
         import chat_feedback

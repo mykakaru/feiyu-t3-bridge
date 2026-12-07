@@ -48,6 +48,9 @@ bridge/outgoing-media/
 bridge/private-bot-outbox/
 bridge/private-bot-results/
 bridge/queue/
+bridge/desktop-delivery-queue/
+bridge/desktop-delivery-history.jsonl
+bridge/desktop-title-reference.local.json
 bridge/tools/
 bridge/watchdog-incidents/
 

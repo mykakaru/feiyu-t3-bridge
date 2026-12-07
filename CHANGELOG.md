@@ -4,6 +4,14 @@
 
 ---
 
+## [v1.1.3] - 2026-12-07
+
+### 托盘集成白名单确定性大视频直发（0 新增常驻进程）
+- **复用现有托盘进程 `WecomBridge.exe`**：在 `WinSta0\Default` 常驻托盘中新增 `Local\XiaoaiWecomDesktopDelivery` 事件与 `desktop-delivery-queue/` 单飞队列消费，按需拉起短时子进程执行并在 ~3~5 秒内退出，零新增桌面常驻进程；`WecomBridge.cs` 保持原有 `csc.exe` 三项 DLL 编译参数，确保旧版本热更新零失败。
+- **双门禁群标题核验 + 确定性发送（零第三方依赖）**：实测企微桌面端（如 `5.0.16.6016`）为自绘窗口（UIA 仅暴露 3 个顶层壳节点），通过内置 `PrintWindow` 像素指纹 + Windows 原生 WinRT OCR（`zh-Hans-CN`）双门禁精确匹配目标白名单群名，不匹配直接 fail-closed 中止；核验通过后走 `Ctrl+F` 定位（未打开时）+ `CF_HDROP` 剪贴板粘贴发送 + 发后消息区变更与弹窗关闭校验，并恢复原文本剪贴板。
+- **CLI 与安全审计**：新增 `bridge_control.py send-desktop-video`（支持 `--dry-run`、`--verify-only`、`--force-ocr`），入队与执行双端校验白名单群、视频后缀、文件完整性与非重解析点，禁止请求重放；`bridge_updater.py` 与 `sanitize_audit.py` 同步保护本地队列、像素参考与审计日志。
+- **第 2 级保原画投递链路升级**：Step 2A 首选肥鱼桥确定性直发（0 模型、0 token、隐藏桌面可直接跨桌触发），失败且 `fallback_recommended=true` 时自动回退 Step 2B Codex 原生模型遍历链（永久禁用 `gpt-6.2-sol`，首选 `gpt-6.1-sol`），均不可用再进 Step 3 拆段。
+
 ## [v1.1.2] - 2026-12-07
 
 ### 超限大视频分级交付规则调整
