@@ -759,7 +759,7 @@ def parse_group_target(text, quotes=()):
     if quoted_push_fids and not re.search(r'(?:只回(?:我)?私聊|仅(?:回)?私聊|只发给我|私发给我|私聊给我|私聊我|只查不发|先别发)', raw):
         return {'kind': 'followup', 'value': quoted_push_fids[0], 'mode': mode}
 
-    # 4. Natural group name ("发到AI测试群" / "发到角色联调" / "发到alice的那个群" / "在交互系统优化群群里回答")
+    # 4. Natural group name ("发到AI咨询过渡群" / "发到男主适配" / "发到peter的那个群" / "在动态抓取优化群里回答")
     for pattern in (IN_GROUP_ANSWER, NATURAL_GROUP_DEST):
         for m in pattern.finditer(raw):
             cand = m.group(1).strip(' ，,。；;！!：:「」『』【】《》"\'')
@@ -774,7 +774,11 @@ def parse_group_target(text, quotes=()):
             mf = FOLLOWUP_ID_RE.search(cand)
             if mf:
                 return {'kind': 'followup', 'value': 'F-' + mf.group(1).upper(), 'mode': mode}
-            # Avoid matching arbitrary sentences unless it mentions 群 or came from 发到/回复到/回到 + short name
+            # Everyday phrases like "回到公司" / "回到家" are NOT group destinations unless "群" is explicit.
+            if pattern is NATURAL_GROUP_DEST and m.group(0).startswith('回到'):
+                if '群' not in cand and '群' not in raw[m.end():min(len(raw), m.end() + 3)]:
+                    continue
+            # Avoid matching arbitrary sentences unless it mentions 群 or came from 发到/回复到 + short name
             if '群' in cand or '群' in raw[max(0, m.start() - 4):min(len(raw), m.end() + 4)] or (
                 pattern is NATURAL_GROUP_DEST and len(cand) <= 18 and not re.search(r'[的了呢吗吧呀]', cand)
             ):
@@ -843,6 +847,12 @@ def resolve_target_for_case(c, root, anchor, clar_history=(), call=None):
                 'resolution': 'deterministic',
             }
 
+    if anchor.get('followup_card_id'):
+        f = c.execute("SELECT chat,id,status FROM colleague_followups WHERE id=?", (anchor['followup_card_id'],)).fetchone()
+        hit = next((g for g in groups if f and g['chat_id'] == f['chat']), None)
+        if not hit or f['status'] != 'open':
+            return {'cancel_group': True}
+        return dict(chat_id=f['chat'], chat_name=hit['chat_name'], followup_id=f['id'],mode='draft',resolution='deterministic')
     if not spec:
         return None
 
@@ -1047,6 +1057,8 @@ def handle_owner_private_command(c, root, item, epoch, *, bot_channel='feiyu', c
             cid = make_case(c, item, 'control', category='control', note=reply, bot_channel=bot_channel)
             _queue_owner_notice(c, item, cid, reply, epoch, bot_channel)
             return True
+        from interactive_cards import supersede
+        supersede(c, 'colleague_followup', f_row['id'])
         groups = list_groups(call)
         gname = group_display_name(f_row['chat'], sessions=groups)
         cid = make_case(c, item, 'group_relay', category='control', note=f'0模型直回 {gname}', bot_channel=bot_channel)
@@ -1257,3 +1269,638 @@ def handle_owner_private_command(c, root, item, epoch, *, bot_channel='feiyu', c
         return True
 
     return False
+
+
+def _load_json_dict(raw):
+    if isinstance(raw, dict):
+        return raw
+    if not raw or not isinstance(raw, str):
+        return {}
+    try:
+        data = json.loads(raw)
+        return data if isinstance(data, dict) else {}
+    except ValueError:
+        return {}
+
+
+def _resolve_case_row(c, case_id):
+    token = (case_id or '').strip()
+    if not token:
+        return None, None
+    rows = c.execute(
+        'SELECT * FROM cases WHERE id=? OR substr(id, -7)=? ORDER BY epoch DESC LIMIT 2',
+        (token, token),
+    ).fetchall()
+    if len(rows) == 1:
+        return dict(rows[0]), None
+    if len(rows) > 1:
+        return None, f'事项短码「{token}」命中多条记录，请改用完整 case_id'
+    return None, f'未找到对应的肥鱼事项「{token}」'
+
+
+def _extract_result_body(work_dir, draft_row, lane_row):
+    from pathlib import Path
+
+    if draft_row and draft_row.get('state') == 'pending_confirm' and (draft_row.get('body') or '').strip():
+        return draft_row['body'].strip()
+    if work_dir:
+        wpath = Path(work_dir)
+        res_file = wpath / 'result.txt'
+        if res_file.is_file():
+            txt = res_file.read_text(encoding='utf-8').strip()
+            if txt:
+                return txt
+        resp_file = wpath / 't3-response.json'
+        if resp_file.is_file():
+            data = _load_json_dict(resp_file.read_text(encoding='utf-8'))
+            fa = (data.get('final_answer') or '').strip()
+            if fa:
+                return fa
+    if lane_row and (lane_row.get('result') or '').strip():
+        return lane_row['result'].strip()
+    if draft_row and (draft_row.get('body') or '').strip():
+        return draft_row['body'].strip()
+    return ''
+
+
+def _notify_owner_local_publish(root, *, case_id, draft_id, bot_channel, owner_chat, notice, now, call=None, private_send=None):
+    """Best-effort immediate owner DM sync notice, with chat_receipts fallback on failure."""
+    import bridge_control
+    import business_queue
+    import chat_feedback
+    import private_bot_control
+
+    sent = False
+    err = ''
+    try:
+        if bot_channel == 'private_bot':
+            sender_fn = private_send or private_bot_control.send_markdown
+            ws_target = owner_chat or private_bot_control.owner_ws_userid(root)
+            resp = sender_fn(root, ws_target, notice)
+        else:
+            resp = bridge_control.send_owner_markdown(root, notice, call=call)
+        sent = bool(isinstance(resp, dict) and resp.get('success') is True and resp.get('errcode', 0) == 0)
+        if not sent and isinstance(resp, dict):
+            err = str(resp.get('errmsg') or resp.get('errcode') or 'send_failed')
+    except Exception as exc:
+        err = type(exc).__name__
+
+    if case_id:
+        phase = f'local_publish_ack:{draft_id}'
+        with business_queue.db(root, True) as c:
+            if sent:
+                c.execute(
+                    """INSERT OR IGNORE INTO chat_receipts(case_id,phase,state,due,attempts,started,finished,detail,body,preflights)
+                       VALUES(?,?,'accepted',?,1,?,?,'local_publish_ack',?,0)""",
+                    (case_id, phase, now, now, now, notice),
+                )
+            else:
+                c.execute(
+                    "INSERT OR IGNORE INTO chat_receipts(case_id,phase,state,due,body) VALUES(?,?,'ready',?,?)",
+                    (case_id, phase, now, notice),
+                )
+        chat_feedback.changed.set()
+    return sent, err
+
+
+def publish_case_to_origin_group(
+    root,
+    *,
+    case_id='',
+    thread_id='',
+    draft_id='',
+    followup_id='',
+    chat_id='',
+    text='',
+    from_result=False,
+    force_resend=False,
+    notify_owner=True,
+    dry_run=False,
+    call=None,
+    private_send=None,
+):
+    """Allow an interactive desktop T3 agent to publish directly to the bound origin group
+    and atomically close the corresponding Feiyu bridge draft/clarification/followup state.
+
+    Safety invariants:
+    - Fail-closed if no origin group is bound or if an explicit chat_id conflicts with the bound group.
+    - Reuses live `group_replies.session` (`chat_type == 'group'`) verification and `validate_group_body`.
+    - Enforces at-most-once delivery via `group_drafts.state` locking unless `force_resend=True`.
+    """
+    from pathlib import Path
+    import business_queue
+    import chat_feedback
+    import clarifications
+    from identity import CLI_OWNER
+    import private_files
+    import t3_dispatch
+    import wecom_cli
+
+    root = Path(root)
+    call_fn = call or wecom_cli.cli_call
+    now = time.time()
+
+    case_row = None
+    draft_row = None
+    lane_row = None
+    route_row = None
+    job_row = None
+    work_dir = None
+    resolved_case_id = (case_id or '').strip()
+    resolved_thread_id = (thread_id or '').strip()
+    explicit_chat_id = (chat_id or '').strip()
+    explicit_followup = (followup_id or '').strip()
+
+    business_queue.initialize(root)
+
+    # 1. Resolve draft / thread / case bindings
+    with business_queue.db(root) as c:
+        install(c)
+        clarifications.install(c)
+        conclusion_notes.install(c)
+
+        if (draft_id or '').strip():
+            drow = c.execute(
+                'SELECT * FROM group_drafts WHERE upper(draft_id)=upper(?)',
+                (draft_id.strip(),),
+            ).fetchone()
+            if not drow:
+                return {'success': False, 'errmsg': f'未找到草稿编号 {draft_id.strip()}'}
+            draft_row = dict(drow)
+            if not resolved_case_id:
+                resolved_case_id = draft_row['case_id']
+
+    if not resolved_case_id and resolved_thread_id and (root / 'local-tasks.sqlite3').is_file():
+        with t3_dispatch.db(root) as tconn:
+            jrow = tconn.execute(
+                'SELECT * FROM t3_jobs WHERE t3_thread_id=? OR t3_triage_thread_id=? ORDER BY rowid DESC LIMIT 1',
+                (resolved_thread_id, resolved_thread_id),
+            ).fetchone()
+            if jrow:
+                job_row = dict(jrow)
+                resolved_case_id = job_row['msgid']
+                if job_row.get('workspace'):
+                    work_dir = Path(job_row['workspace'])
+
+    with business_queue.db(root) as c:
+        if not resolved_case_id and resolved_thread_id:
+            crow = c.execute(
+                'SELECT case_id FROM clarifications WHERE thread_id=? ORDER BY round_no DESC LIMIT 1',
+                (resolved_thread_id,),
+            ).fetchone()
+            if crow:
+                resolved_case_id = crow['case_id']
+
+        if resolved_case_id:
+            case_row, err = _resolve_case_row(c, resolved_case_id)
+            if err:
+                if draft_row and not (case_id or '').strip():
+                    case_row = None
+                    resolved_case_id = ''
+                else:
+                    return {'success': False, 'errmsg': err}
+            if case_row:
+                resolved_case_id = case_row['id']
+                if not draft_row:
+                    drow = c.execute(
+                        'SELECT * FROM group_drafts WHERE case_id=? ORDER BY created_at DESC LIMIT 1',
+                        (resolved_case_id,),
+                    ).fetchone()
+                    if drow:
+                        draft_row = dict(drow)
+                lrow = c.execute(
+                    "SELECT * FROM lanes WHERE case_id=? AND target='local'",
+                    (resolved_case_id,),
+                ).fetchone()
+                if lrow:
+                    lane_row = dict(lrow)
+                rrow = c.execute(
+                    'SELECT * FROM request_routes WHERE case_id=?',
+                    (resolved_case_id,),
+                ).fetchone()
+                if rrow:
+                    route_row = dict(rrow)
+
+    if resolved_case_id and not job_row and (root / 'local-tasks.sqlite3').is_file():
+        with t3_dispatch.db(root) as tconn:
+            jrow = tconn.execute('SELECT * FROM t3_jobs WHERE msgid=?', (resolved_case_id,)).fetchone()
+            if jrow:
+                job_row = dict(jrow)
+                if job_row.get('workspace'):
+                    work_dir = Path(job_row['workspace'])
+                if not resolved_thread_id and job_row.get('t3_thread_id'):
+                    resolved_thread_id = job_row['t3_thread_id']
+
+    if not case_row and not draft_row and not explicit_followup and not explicit_chat_id:
+        return {
+            'success': False,
+            'errmsg': '未找到可发布的肥鱼事项或目标群绑定（请传入 --case-id / --draft-id / --thread-id 或 --followup-id）',
+        }
+
+    # 2. Load manifest & resolve authoritative origin target group
+    manifest = {}
+    if case_row and case_row.get('frozen'):
+        manifest = _load_json_dict(case_row['frozen']).get('manifest') or {}
+    if not manifest and job_row and job_row.get('context_json'):
+        manifest = _load_json_dict(job_row['context_json']).get('manifest') or {}
+    if not manifest and work_dir and (work_dir / 'manifest.json').is_file():
+        manifest = _load_json_dict((work_dir / 'manifest.json').read_text(encoding='utf-8'))
+
+    bound_chat_id = ''
+    bound_chat_name = ''
+    resolved_followup_id = None
+
+    if draft_row and draft_row.get('target_chat_id'):
+        bound_chat_id = draft_row['target_chat_id']
+        bound_chat_name = draft_row.get('target_chat_name') or ''
+        resolved_followup_id = draft_row.get('followup_id') or None
+    elif isinstance(manifest.get('target_group'), dict) and manifest['target_group'].get('chat_id'):
+        tg = manifest['target_group']
+        bound_chat_id = str(tg['chat_id']).strip()
+        bound_chat_name = str(tg.get('chat_name') or '').strip()
+        resolved_followup_id = tg.get('followup_id') or None
+    elif case_row and (
+        (route_row and route_row.get('origin_kind') == 'group')
+        or isinstance(manifest.get('group_reply'), dict)
+        or str(case_row.get('chat') or '').startswith('wrk')
+    ):
+        bound_chat_id = str(case_row['chat']).strip()
+
+    with business_queue.db(root) as c:
+        if explicit_followup:
+            f_row = None
+            if explicit_followup.startswith('f_'):
+                f_row = c.execute('SELECT * FROM colleague_followups WHERE id=?', (explicit_followup,)).fetchone()
+            else:
+                f_row = resolve_followup(c, explicit_followup)
+            if not f_row:
+                return {'success': False, 'errmsg': f'未找到群友提问编号 {explicit_followup}'}
+            if bound_chat_id and f_row['chat'] != bound_chat_id:
+                return {'success': False, 'errmsg': 'followup_target_group_mismatch'}
+            bound_chat_id = bound_chat_id or f_row['chat']
+            resolved_followup_id = f_row['id']
+
+        if not resolved_followup_id and bound_chat_id:
+            for member in (manifest.get('members') or []):
+                for q in (member.get('quotes') or []):
+                    if isinstance(q, str):
+                        m_f = FOLLOWUP_ID_RE.search(q)
+                        if m_f:
+                            f_row = resolve_followup(c, 'F-' + m_f.group(1))
+                            if f_row and f_row['chat'] == bound_chat_id:
+                                resolved_followup_id = f_row['id']
+                                break
+                if resolved_followup_id:
+                    break
+
+    if explicit_chat_id:
+        if bound_chat_id and explicit_chat_id != bound_chat_id:
+            return {
+                'success': False,
+                'errmsg': f'指定目标群 {explicit_chat_id} 与原事项绑定群 {bound_chat_id} 不一致，已拒绝发送',
+            }
+        bound_chat_id = explicit_chat_id
+
+    if not bound_chat_id:
+        return {
+            'success': False,
+            'errmsg': 'no_origin_group_bound（该事项未绑定原群或目标群，拒绝盲发；请确认原群后再传 --chat-id 或 --followup-id）',
+        }
+
+    # 3. Resolve & sanitize body
+    raw_body = (text or '').strip()
+    if not raw_body:
+        raw_body = _extract_result_body(work_dir, draft_row, lane_row)
+    if not raw_body:
+        return {'success': False, 'errmsg': '发群正文为空（请传入 --text / --text-file 或确保 result.txt 存在）'}
+
+    clean_body = private_files.plain_source_citations(raw_body, work=work_dir).strip()
+    try:
+        safe_body = validate_group_body(clean_body, bound_chat_id)
+    except ValueError as exc:
+        return {'success': False, 'errmsg': str(exc)}
+
+    # 4. Live WeCom group session verification (strictly chat_type == 'group')
+    try:
+        verified_chat_id = group_replies.session(call_fn, bound_chat_id)
+    except Exception as exc:
+        return {
+            'success': False,
+            'errmsg': f'目标群未通过大肥鱼实时会话校验：{exc}',
+            'target_chat_id': bound_chat_id,
+        }
+    target_chat_name = bound_chat_name or group_display_name(verified_chat_id, call=call_fn)
+    if target_chat_name.startswith(('原群（', '未命名群（')):
+        refreshed_name = group_display_name(verified_chat_id, call=call_fn)
+        if refreshed_name:
+            target_chat_name = refreshed_name
+
+    bot_channel = (
+        (draft_row.get('bot_channel') if draft_row else None)
+        or (case_row.get('bot_channel') if case_row else None)
+        or manifest.get('bot_channel')
+        or 'feiyu'
+    )
+    owner_chat = (
+        (draft_row.get('owner_chat') if draft_row else None)
+        or (case_row.get('chat') if (case_row and not str(case_row.get('chat') or '').startswith('wrk')) else None)
+        or CLI_OWNER
+    )
+    owner_sender = (
+        (draft_row.get('owner_sender') if draft_row else None)
+        or (case_row.get('sender') if case_row else None)
+        or CLI_OWNER
+    )
+
+    if dry_run:
+        return {
+            'success': True,
+            'dry_run': True,
+            'case_id': resolved_case_id,
+            'draft_id': draft_row['draft_id'] if draft_row else None,
+            'thread_id': resolved_thread_id,
+            'target_chat_id': verified_chat_id,
+            'target_chat_name': target_chat_name,
+            'followup_id': resolved_followup_id,
+            'bot_channel': bot_channel,
+            'body': safe_body,
+        }
+
+    # 5. Atomic at-most-once lock in group_drafts
+    digest = sha256(safe_body.encode('utf-8')).hexdigest()
+    effective_case_id = resolved_case_id or f'local_{digest[:16]}'
+    prev_draft_state = None
+    active_draft_id = None
+
+    with business_queue.db(root, True) as c:
+        install(c)
+        if resolved_case_id and not force_resend:
+            sent_draft = c.execute(
+                "SELECT * FROM group_drafts WHERE case_id=? AND state IN ('sent','sending') ORDER BY created_at DESC LIMIT 1",
+                (resolved_case_id,),
+            ).fetchone()
+            if sent_draft:
+                return {
+                    'success': True,
+                    'already_sent': True,
+                    'case_id': resolved_case_id,
+                    'draft_id': sent_draft['draft_id'],
+                    'state': sent_draft['state'],
+                    'target_chat_id': sent_draft['target_chat_id'],
+                    'target_chat_name': sent_draft['target_chat_name'],
+                    'errmsg': '该事项已发送或正在发送中，已拦截重复发群（如需强行重发请显式传 --force-resend）',
+                }
+            if route_row and route_row.get('origin_kind') == 'group':
+                orig_sent = c.execute(
+                    "SELECT 1 FROM chat_receipts WHERE case_id=? AND phase=? AND state='accepted'",
+                    (resolved_case_id, group_replies.PHASE),
+                ).fetchone()
+                if orig_sent:
+                    return {
+                        'success': True,
+                        'already_sent': True,
+                        'case_id': resolved_case_id,
+                        'draft_id': None,
+                        'state': 'sent',
+                        'target_chat_id': verified_chat_id,
+                        'target_chat_name': target_chat_name,
+                        'errmsg': '该原群事项已发送过答复，已拦截重复发群（如需强行重发请显式传 --force-resend）',
+                    }
+
+        reusable = None
+        if draft_row:
+            cur = c.execute('SELECT * FROM group_drafts WHERE draft_id=?', (draft_row['draft_id'],)).fetchone()
+            if cur and cur['state'] in ('pending_confirm', 'approved_direct', 'rejected', 'cancelled'):
+                reusable = dict(cur)
+
+        if reusable:
+            prev_draft_state = reusable['state']
+            active_draft_id = reusable['draft_id']
+            updated = c.execute(
+                """UPDATE group_drafts
+                   SET body=?, body_sha256=?, target_chat_id=?, target_chat_name=?,
+                       followup_id=COALESCE(?, followup_id), state='sending',
+                       updated_at=?, detail='local_agent_sending'
+                   WHERE draft_id=? AND state=?""",
+                (safe_body, digest, verified_chat_id, target_chat_name,
+                 resolved_followup_id, now, active_draft_id, prev_draft_state),
+            ).rowcount
+            if not updated:
+                return {'success': False, 'errmsg': '草稿状态已并发变更，已中止以避免重复发群'}
+        else:
+            did = _make_draft_id(f'{effective_case_id}:{verified_chat_id}')
+            while c.execute('SELECT 1 FROM group_drafts WHERE draft_id=?', (did,)).fetchone():
+                did = _make_draft_id(f'{effective_case_id}:{did}:{time.time_ns()}')
+            active_draft_id = did
+            c.execute(
+                """INSERT INTO group_drafts(
+                       draft_id, case_id, bot_channel, owner_chat, owner_sender,
+                       target_chat_id, target_chat_name, followup_id, body, body_sha256,
+                       state, created_at, updated_at, detail
+                   ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (active_draft_id, effective_case_id, bot_channel, owner_chat, owner_sender,
+                 verified_chat_id, target_chat_name, resolved_followup_id, safe_body, digest,
+                 'sending', now, now, 'local_agent_sending'),
+            )
+
+    # 6. Deliver via 大肥鱼 (`wecom-cli`), handling optional outputs/ attachments safely
+    wire_body = safe_body
+    files_ok = True
+    outcome = 'unknown'
+    send_detail = 'unconfirmed_send'
+    try:
+        refs = private_files.references(safe_body) if resolved_case_id else []
+        if refs:
+            def _local_authorized():
+                with business_queue.db(root) as conn:
+                    dcur = conn.execute('SELECT state,target_chat_id FROM group_drafts WHERE draft_id=?', (active_draft_id,)).fetchone()
+                    return bool(dcur and dcur['state'] == 'sending' and dcur['target_chat_id'] == verified_chat_id)
+            wire_body, files_ok = private_files.group_result(
+                root, resolved_case_id, verified_chat_id, safe_body, refs, call_fn, _local_authorized,
+            )
+            wire_body = validate_group_body(wire_body, verified_chat_id)
+
+        payload = {'chat_id': verified_chat_id, 'msg_type': 'markdown', 'markdown': {'content': wire_body}}
+        response = call_fn(['message', 'aibot', 'send', '--json', json.dumps(payload, ensure_ascii=False)])
+        if isinstance(response, dict) and response.get('success') is True and response.get('errcode', 0) == 0:
+            outcome = 'accepted' if files_ok else 'file_incomplete'
+            send_detail = 'local_agent_published'
+        elif isinstance(response, dict) and response.get('success') is False:
+            outcome = 'rejected'
+            send_detail = str(response.get('errmsg') or response.get('errcode') or 'wecom_send_rejected')[:200]
+        else:
+            outcome = 'unknown'
+            send_detail = 'unconfirmed_send'
+    except Exception as exc:
+        outcome = 'unknown'
+        send_detail = f'{type(exc).__name__}: {exc}'[:200]
+
+    done_ts = time.time()
+    if outcome not in ('accepted', 'file_incomplete'):
+        rollback_state = prev_draft_state if (outcome == 'rejected' and prev_draft_state == 'pending_confirm') else outcome
+        with business_queue.db(root, True) as c:
+            c.execute(
+                'UPDATE group_drafts SET state=?, updated_at=?, detail=? WHERE draft_id=?',
+                (rollback_state, done_ts, send_detail, active_draft_id),
+            )
+        return {
+            'success': False,
+            'outcome': outcome,
+            'draft_id': active_draft_id,
+            'case_id': resolved_case_id,
+            'target_chat_id': verified_chat_id,
+            'target_chat_name': target_chat_name,
+            'errmsg': f'发群失败（{outcome}）：{send_detail}',
+        }
+
+    # 7. Atomically sync Feiyu bridge state so drafts, followups, clarifications & t3_jobs are closed
+    closed_qids = []
+    followup_resolved = False
+    t3_job_synced = False
+
+    with business_queue.db(root, True) as c:
+        install(c)
+        clarifications.install(c)
+        conclusion_notes.install(c)
+
+        c.execute(
+            "UPDATE group_drafts SET state='sent', body=?, body_sha256=?, sent_at=?, updated_at=?, detail='local_agent_published' WHERE draft_id=?",
+            (wire_body, sha256(wire_body.encode('utf-8')).hexdigest(), done_ts, done_ts, active_draft_id),
+        )
+        if resolved_followup_id:
+            conclusion_notes.resolve_followup_case(c, resolved_followup_id, now=done_ts)
+            followup_resolved = True
+
+        if resolved_case_id:
+            open_qs = c.execute(
+                "SELECT qid FROM clarifications WHERE case_id=? AND state='open'",
+                (resolved_case_id,),
+            ).fetchall()
+            closed_qids = [r['qid'] for r in open_qs]
+            if closed_qids:
+                c.execute(
+                    """UPDATE clarifications
+                       SET state='resolved', answer_text='已由本地 T3 桌面端直接发群解决', answered_at=?
+                       WHERE case_id=? AND state='open'""",
+                    (done_ts, resolved_case_id),
+                )
+
+            note_text = f'已由本地桌面端直发至【{target_chat_name}】（编号 {active_draft_id}）'
+            c.execute(
+                """UPDATE cases
+                   SET category=CASE WHEN category IN ('awaiting_clarification','collecting') THEN 'work' ELSE category END,
+                       note=?, updated=?
+                   WHERE id=?""",
+                (note_text, done_ts, resolved_case_id),
+            )
+            c.execute(
+                """UPDATE lanes
+                   SET state='completed', changed=?, result=?, detail=?
+                   WHERE case_id=? AND target='local'""",
+                (done_ts, wire_body, f'local_agent_published:{active_draft_id}', resolved_case_id),
+            )
+            c.execute(
+                """UPDATE chat_receipts
+                   SET state='disabled', finished=?, detail='resolved_by_local_publish'
+                   WHERE case_id=? AND state IN ('ready','waiting')
+                     AND (phase IN ('final', ?) OR phase LIKE 'clarify:%' OR phase LIKE 'progress:%' OR phase LIKE 'group_relay:%')""",
+                (done_ts, resolved_case_id, group_replies.PHASE),
+            )
+            if route_row and route_row.get('origin_kind') == 'group':
+                c.execute(
+                    """INSERT OR IGNORE INTO chat_receipts(case_id,phase,state,due,attempts,started,finished,detail,body,preflights)
+                       VALUES(?,?,'accepted',?,1,?,?,'local_agent_published',?,0)""",
+                    (resolved_case_id, group_replies.PHASE, done_ts, done_ts, done_ts, wire_body),
+                )
+            c.execute(
+                'INSERT INTO observations(case_id,source,at,detail) VALUES(?,?,?,?)',
+                (
+                    resolved_case_id,
+                    'local_agent_publish',
+                    done_ts,
+                    json.dumps({
+                        'draft_id': active_draft_id,
+                        'target_chat_id': verified_chat_id,
+                        'target_chat_name': target_chat_name,
+                        'followup_id': resolved_followup_id,
+                        'closed_qids': closed_qids,
+                        'thread_id': resolved_thread_id,
+                    }, ensure_ascii=False),
+                ),
+            )
+
+    if resolved_case_id and (root / 'local-tasks.sqlite3').is_file():
+        try:
+            with t3_dispatch.db(root) as tconn:
+                jcur = tconn.execute('SELECT state FROM t3_jobs WHERE msgid=?', (resolved_case_id,)).fetchone()
+                if jcur:
+                    if jcur['state'] in ('awaiting_clarification', 'queued', 'resume_queued', 'heavy_queued', 'heavy_resume_queued'):
+                        tconn.execute(
+                            """UPDATE t3_jobs
+                               SET state='completed', updated=?, clarification_qid=NULL,
+                                   last_event='local_agent_published', detail=?,
+                                   t3_archive_after=?, lease=NULL, pid=NULL, worker_identity=NULL
+                               WHERE msgid=?""",
+                            (
+                                t3_dispatch.stamp(),
+                                f'已由本地桌面端直发至【{target_chat_name}】（编号 {active_draft_id}）',
+                                t3_dispatch._archive_deadline(root),
+                                resolved_case_id,
+                            ),
+                        )
+                        t3_job_synced = True
+                    tconn.execute(
+                        'INSERT INTO log(at,msgid,kind,detail) VALUES(?,?,?,?)',
+                        (
+                            t3_dispatch.stamp(),
+                            resolved_case_id,
+                            'local_agent_published',
+                            f'draft={active_draft_id} chat={verified_chat_id} closed_qids={",".join(closed_qids)}',
+                        ),
+                    )
+        except Exception:
+            pass
+
+    chat_feedback.changed.set()
+
+    # 8. Notify owner in private chat that this issue has been published & resolved locally
+    owner_notified = False
+    owner_notify_err = ''
+    if notify_owner:
+        case_tag = f' · 事项〔{resolved_case_id[-7:]}〕' if resolved_case_id else ''
+        f_tag = f' · 已结案 F-{resolved_followup_id[-6:].upper()}' if resolved_followup_id else ''
+        q_tag = f' · 已关闭追问 {"、".join(closed_qids)}' if closed_qids else ''
+        notice = (
+            f'已由本地桌面端直接发送到【{target_chat_name}】（编号 {active_draft_id}{case_tag}{f_tag}{q_tag}），'
+            '肥鱼桥已同步标记解决，无需再在企微回复「发」。'
+        )
+        owner_notified, owner_notify_err = _notify_owner_local_publish(
+            root,
+            case_id=resolved_case_id,
+            draft_id=active_draft_id,
+            bot_channel=bot_channel,
+            owner_chat=owner_chat,
+            notice=notice,
+            now=done_ts,
+            call=call_fn,
+            private_send=private_send,
+        )
+
+    return {
+        'success': True,
+        'already_sent': False,
+        'outcome': outcome,
+        'files_ok': files_ok,
+        'draft_id': active_draft_id,
+        'case_id': resolved_case_id,
+        'thread_id': resolved_thread_id,
+        'target_chat_id': verified_chat_id,
+        'target_chat_name': target_chat_name,
+        'followup_id': resolved_followup_id,
+        'followup_resolved': followup_resolved,
+        'closed_qids': closed_qids,
+        't3_job_synced': t3_job_synced,
+        'owner_notified': owner_notified,
+        'owner_notify_error': owner_notify_err,
+        'body_sha256': sha256(wire_body.encode('utf-8')).hexdigest(),
+    }

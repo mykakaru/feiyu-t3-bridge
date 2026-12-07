@@ -166,3 +166,13 @@ python scripts/sanitize_audit.py
 ## License
 
 [MIT](LICENSE)
+
+## v1.2.0 主人私聊
+
+在克劳德发送 `/ls` 选择对话，`/new` 新建，`/log` 查看精简记录，`/log full` 展开，`/exit` 退出。空闲超时由 `focus_idle_ttl_seconds` 控制，默认 2700 秒，设为 0 可关闭。发「新开：」另派事项。大肥鱼继续按事项受理。
+
+Agent 选项、追问、群友提问、待发草稿及「看状态」提供配套卡片。文字和引用回复继续可用。看板可引用回复「A 记录」「A 展开」「A 详情」。普通克劳德任务可在一条气泡里同步计划、进度及短结果。等待确认、超过九分钟和含附件的结果使用独立通知。
+
+`/bridge-version` 查看桥版本，`/update check` 查看公告，`/update` 安装；「看版本」继续查询工程 P4。可选桌面 Sidecar 通过本机回环和 Bearer 令牌连接，安装说明见 scripts/install_antigravity_sidecar.ps1。
+
+公开版从 `FEIYU_CLI_OWNER` 读取经官方 CLI 核实的主人 ID，SDK 私聊依赖已验证的本机身份映射。工程版本查询使用 `P4PORT`、`P4USER`、`FEIYU_DEPOT_ROOT` 和各工作区的 `FEIYU_DEV1_ROOT` / `FEIYU_DEV1_CLIENT`（dev2 同理）。

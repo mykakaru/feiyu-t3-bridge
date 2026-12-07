@@ -21,7 +21,7 @@ STATUS = 'context-watch-status.json'
 MARKER = re.compile(r'高保真|(?<!\w)high[- ]fidelity(?!\w)|\[protected\]', re.I)
 MOTION = re.compile(r'动画|骨骼|曲线|蒙太奇|混合空间|走跑|停步|转身|落地|翻越|攀登|节奏|重量感|盲测|重定向|手感|'
                     r'\b(?:animation|locomotion|root\s*motion|ik|pivot|strafe|vault|mantle|climb)\b', re.I | re.ASCII)
-STANDARD = re.compile(r'肥鱼桥|企微|桥接|文档|\b(?:issue|tracker|watchdog|quota|context|wiki|adb)\b', re.I | re.ASCII)
+STANDARD = re.compile(r'肥鱼桥|企微|桥接|文档|\b(?:issue|tracker|watchdog|quota|context|i?wiki|adb)\b', re.I | re.ASCII)
 # Append project-specific skill names via FEIYU_CONTEXT_WATCH_EXTRA_SKILLS (comma-separated) if needed.
 _BASE_SKILLS = ('animation-polish', 'jump-design', 'example-vault-planner', 'gemini-native-media', 'analyze-local-media')
 _EXTRA_SKILLS = tuple(s.strip() for s in os.environ.get('FEIYU_CONTEXT_WATCH_EXTRA_SKILLS', '').split(',') if s.strip())

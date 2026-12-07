@@ -1,0 +1,23 @@
+'use strict';
+const fs=require('node:fs'),path=require('node:path'),os=require('node:os'),assert=require('node:assert/strict'),{spawnSync}=require('node:child_process');
+const tmp=fs.mkdtempSync(path.join(os.tmpdir(),'wecom-retry-fixture-'));
+for(const name of ['sealed_media.py','sealed_media.cjs','bridge_control.py','retry_media.cjs','inbox.cjs','scoped_media.cjs','media_download_worker.cjs','card_ipc.cjs'])fs.copyFileSync(path.join(__dirname,'../bridge',name),path.join(tmp,name));
+const inbox=require(path.join(tmp,'inbox.cjs'));
+(async()=>{
+ const b={msgid:'isolated-fixture',from:{userid:'fixture'},chattype:'single',msgtype:'file',file:{url:'https://untrusted.invalid/file?secret=fixture',aeskey:'secret-test-fixture'}};
+ const r=await inbox.receive(tmp,b,()=>{throw Error('must_not_download')});
+ assert.equal(r.media_source_sealed,true);assert.equal(r.attachments[0].reason,'unsupported_media_host');
+ const result=spawnSync(process.execPath,[path.join(tmp,'retry_media.cjs'),b.msgid],{encoding:'utf8',windowsHide:true,timeout:15000});
+ assert.equal(result.status,0);assert.equal(result.stdout.includes('unsupported_media_host'),true);
+ assert.equal(result.stdout.includes('secret-test-fixture'),false);assert.equal(result.stdout.includes('secret=fixture'),false);
+ const row=inbox.readRecord(tmp,b.msgid);
+ assert.equal(row.delivery,'pending');assert.equal(row.media_source_sealed,true);
+ const invoke=()=>spawnSync(process.execPath,[path.join(tmp,'retry_media.cjs'),b.msgid],{encoding:'utf8',windowsHide:true,timeout:15000});
+ inbox.saveMedia(tmp,{...row,attachments:[{type:'file',state:'downloaded'}]});
+ assert.match(invoke().stderr,/media_not_retryable/);
+ inbox.saveMedia(tmp,{...row,attachments:[{type:'file',state:'unavailable',failure:{http_status:403}}]});
+ assert.match(invoke().stderr,/source_access_denied/);
+ inbox.saveMedia(tmp,{...row,media_status:'processing'});
+ assert.match(invoke().stderr,/media_not_retryable/);
+ console.log(JSON.stringify({passed:true,tests:['sealed stage','blocked media retry','no network for untrusted host','no secret output','pending preserved'],fixture_root:tmp}));
+})();

@@ -4,6 +4,24 @@
 
 ---
 
+## [v1.2.0] - 2026-12-07
+
+### 企微原生交互卡片、单气泡实时流式、可控专注连聊与手机零变砖热更新
+- **全场景企微原生交互卡片 + 点击原地锁卡 + SQLite 原子单次消费（`bridge/interactive_cards.py` + `bridge/card_ipc.cjs`）**：
+  - 双 Bot（`克劳德` 私聊与 `大肥鱼` 主人私聊）统一支持 `button_interaction`、`vote_interaction`、`multiple_interaction` 主动推卡及 5 秒内 `updateTemplateCard` 原地置灰锁卡；已发卡片结构持久化至 `sent-cards/`（跨接收器重启仍可正常锁卡）。
+  - 所有卡片操作均绑定 `business.sqlite3` 原子单次消费与版本/哈希核验，文本或引用先回复后旧卡自动标记 `superseded` 失效，完整覆盖：`ask --option`（`A-XXXX` 跨线程提问点选）、`Q-XXXX` 澄清/断点确认、`F-xxxxxx` 群友提问一键拟稿/忽略、`D-xxxx` 群草稿一键发原群/作废及 `【看状态】` 看板快捷操作（全程保留原有长按引用打字双通道）。
+- **单气泡实时流式仪表盘（`replyStream` + `bridge/case_streams.py` + `bridge/engine_router.py`）**：
+  - 只读查询 T3 `statev2.sqlite` 投影提取实时工具动作、Todo 步骤清单、已改文件与活跃子代理，并与 `case-note --kind plan` 开工思路合并在同一条流式气泡内每 3 秒节流刷新；9 分钟内完结原地替换为最终答复，零过程废话气泡；超过 9 分钟或进入 `ASK`/`blocker` 自动优雅封口并切换为独立主动推送，确保手机锁屏通知正常震动提醒。
+- **状态看板增强与手机窄屏精简历史（`bridge/status_board.py`）**：
+  - `A 进度` / `A 详情` 新增 0 Token 实时步骤与改文件列表展示；新增只读看板动作 `A 记录`（自动按轮次去重、剥离协议头与本地 `file://` 长路径、折叠 >3 行代码块、拍平宽表格）与 `A 展开`（查看完整原文）。
+- **克劳德专属可控专注连聊（`bridge/focus_chat.py`）**：
+  - 支持 `/ls` 单选卡切入对话、免引用连续打字/语音/传图交流、`/new` 三下拉建单卡、`/log`、`/who`、`/stop`、`/exit`；严格按 `(bot_channel, owner_chat)` 隔离在 `private_bot` 通道，底层直连 T3 WebSocket `steer_active` 实时引导，并内置默认 **45 分钟空闲自动退焦**（`focus_idle_ttl_seconds=2700`）防止跨时段误串台。
+- **手机端零变砖热更新与上线确认回执（`bridge/bridge_updater.py` + `bridge/bridge_daemon.py`）**：
+  - 支持手机私聊 `/bridge-version`（`【桥版本】`，与查游戏工程 P4 版本的 `【看版本】` 互不冲突）、`/update check`（`【检查桥更新】`）与 `/update`（`【更新肥鱼桥】`）。
+  - 在改动线上首个文件前，先于隔离临时目录完成全量 `py_compile`、`node --check` 与 `csc.exe` 托盘预编译门禁（任一失败立即中止，生产目录零改动）；清理已消费的 `daemon-reload.request`，并在新守护进程上线且通道认证就绪后自动回推 `✅ 肥鱼桥热重载完成`。
+- **可选桌面版 `Antigravity.exe` 官方 Sidecar 双引擎适配（`bridge/antigravity_client.py` + `sidecar/wecom_bridge_sidecar/`）**：
+  - 支持按需运行 `scripts/install_antigravity_sidecar.ps1` 接入独立桌面版 `Antigravity.exe` 窗口会话（纯 `127.0.0.1` 回环 + 随机 256-bit Bearer Token + 本地 `transcript.jsonl` 解析）；未启用时零网络请求、零额外开销。
+
 ## [v1.1.3] - 2026-12-07
 
 ### 托盘集成白名单确定性大视频直发（0 新增常驻进程）

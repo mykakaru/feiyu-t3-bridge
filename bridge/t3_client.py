@@ -885,6 +885,103 @@ def start_thread(
     return res
 
 
+def _steerable_run_state(root, thread_id):
+    """Return (steerable_run_id, has_active_run) matching T3's latestSteerableRun."""
+    try:
+        with contextlib.closing(_projection(root)) as conn:
+            runs = conn.execute(
+                "SELECT run_id, status, payload_json FROM orchestration_v2_projection_runs "
+                "WHERE thread_id=? AND status IN ('preparing','starting','running','queued') "
+                "ORDER BY ordinal DESC",
+                (str(thread_id),),
+            ).fetchall()
+            if not runs:
+                return None, False
+            for r in runs:
+                if str(r['status'] or '').lower() != 'running':
+                    continue
+                try:
+                    payload = json.loads(r['payload_json'] or '{}')
+                except ValueError:
+                    payload = {}
+                attempt_id = payload.get('activeAttemptId')
+                if not attempt_id:
+                    continue
+                turn = conn.execute(
+                    "SELECT 1 FROM orchestration_v2_projection_provider_turns "
+                    "WHERE thread_id=? AND run_attempt_id=? AND status='running' LIMIT 1",
+                    (str(thread_id), str(attempt_id)),
+                ).fetchone()
+                if turn:
+                    return r['run_id'], True
+            return None, True
+    except (OSError, ValueError, sqlite3.Error):
+        return None, False
+
+
+def _dispatch_thread_message(
+    root,
+    thread_id,
+    message,
+    *,
+    mode='auto',
+    timeout=20,
+    runner=subprocess.run,
+):
+    """Send a message using T3 WebSocket RPC with steering (`steer_active` / `auto`)."""
+    steerable_run_id, has_active_run = _steerable_run_state(root, thread_id)
+    if steerable_run_id and mode in ('auto', 'steer'):
+        dispatch_mode = {'type': 'steer_active', 'targetRunId': steerable_run_id}
+        delivery_intent = 'steer' if mode == 'steer' else 'auto'
+    elif has_active_run and mode == 'auto':
+        dispatch_mode = {'type': 'queue_after_active'}
+        delivery_intent = 'auto'
+    elif mode == 'steer':
+        raise RuntimeError(f'thread_not_steerable:{thread_id}')
+    else:
+        dispatch_mode = {'type': 'start_immediately'}
+        delivery_intent = 'auto' if mode == 'auto' else None
+
+    def _send_once(dmode):
+        msg_id = f'message:feiyu:{secrets.token_hex(12)}'
+        cmd = {
+            'type': 'message.dispatch',
+            'commandId': f'feiyu:send:{secrets.token_hex(12)}',
+            'threadId': str(thread_id),
+            'messageId': msg_id,
+            'text': str(message),
+            'attachments': [],
+            'dispatchMode': dmode,
+            'createdBy': 'user',
+            'creationSource': 'web',
+        }
+        if delivery_intent:
+            cmd['deliveryIntent'] = delivery_intent
+        return _ws_rpc_call(root, 'orchestration.dispatchCommand', cmd, scopes=('orchestration:operate',), timeout=timeout, runner=runner), msg_id
+
+    exit_obj, msg_id = _send_once(dispatch_mode)
+    if exit_obj.get('_tag') != 'Success' and dispatch_mode.get('type') == 'steer_active' and mode == 'auto':
+        # Active run may have finished right between state read and RPC; start immediately instead.
+        exit_obj, msg_id = _send_once({'type': 'start_immediately'})
+    if exit_obj.get('_tag') != 'Success':
+        raise RuntimeError(_extract_rpc_error(exit_obj))
+    val = exit_obj.get('value') if isinstance(exit_obj.get('value'), dict) else {}
+    run_id = val.get('runId') or (steerable_run_id if dispatch_mode.get('type') == 'steer_active' else None)
+    status = 'steered' if dispatch_mode.get('type') == 'steer_active' else ('queued' if dispatch_mode.get('type') == 'queue_after_active' else 'started')
+    return {
+        'exit_code': 0,
+        'thread_id': str(thread_id),
+        'run_id': run_id,
+        'message_id': msg_id,
+        'status': status,
+        'delivery': status,
+        'reply': '',
+        'error': None,
+        'waiting_for_answer': False,
+        'raw': val,
+    }
+
+
 def send_message(
     root,
     thread_id,
@@ -893,11 +990,14 @@ def send_message(
     wait=True,
     timeout=None,
     runner=subprocess.run,
+    mode='auto',
 ):
-    args = ['thread', 'send', '--json']
+    if mode not in ('auto', 'steer', 'queue'):
+        raise ValueError(f'unsupported send_message mode: {mode!r}')
+
+    prev_run_id = None
+    prev_run_count = None
     if wait and runner is subprocess.run:
-        prev_run_id = None
-        prev_run_count = None
         try:
             snap = show_thread(root, thread_id, messages=1, timeout=15)
             th = snap.get('thread') if isinstance(snap, dict) else None
@@ -906,6 +1006,32 @@ def send_message(
                 prev_run_count = int(th.get('runCount') or 0)
         except Exception:
             pass
+
+    if mode != 'queue' and runner is subprocess.run:
+        try:
+            sent = _dispatch_thread_message(
+                root, thread_id, message, mode=mode,
+                timeout=min(30.0, launch_timeout(root)), runner=runner,
+            )
+            tid = sent.get('thread_id') or thread_id
+            _notify_thread_ready(tid, sent.get('run_id'), '')
+            if not wait:
+                return sent
+            return wait_for_thread(
+                root,
+                tid,
+                run_id=sent.get('run_id'),
+                prev_run_id=None if sent.get('status') == 'steered' else prev_run_id,
+                prev_run_count=None if sent.get('status') == 'steered' else prev_run_count,
+                timeout=turn_timeout(root, timeout),
+            )
+        except Exception:
+            if mode == 'steer':
+                raise
+            # Fall back to official CLI (`queue`) only if WebSocket steer dispatch is unavailable.
+
+    args = ['thread', 'send', '--json']
+    if wait and runner is subprocess.run:
         send_args = [*args, str(thread_id), '-']
         proc = _run_cli(root, send_args, input_text=message, timeout=launch_timeout(root), runner=runner)
         sent = _result_from_proc(proc, fallback_thread_id=thread_id)

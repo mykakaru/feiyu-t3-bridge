@@ -1,9 +1,10 @@
 """Offline quota relay acceptance. Every T3 launch and WeCom delivery is intercepted."""
+
 import sys as _sys
 from pathlib import Path as _Path
-_BRIDGE_DIR = str(_Path(__file__).resolve().parent.parent / 'bridge')
-if _BRIDGE_DIR not in _sys.path:
-    _sys.path.insert(0, _BRIDGE_DIR)
+_sys.path.insert(0, str(_Path(__file__).resolve().parent.parent / "bridge"))
+import os as _os
+_os.environ.setdefault("FEIYU_CLI_OWNER", "fixture_owner_cli")
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import json

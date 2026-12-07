@@ -45,6 +45,7 @@ ALLOWED_SOURCE_EXTS = {'.py', '.cjs', '.js', '.mjs', '.cs', '.ps1', '.vbs', '.md
 ALLOWED_EXACT_JSON = {'version.json', 'updates.json'}
 
 PROTECTED_FILENAMES = {
+    'post-update-notice.json',
     'desktop-title-reference.local.json',
     't3-bridge-config.json',
     'identity_mapping.json',
@@ -92,6 +93,7 @@ PROTECTED_SUFFIXES = (
 PROTECTED_PREFIXES = ('deployment-',)
 
 PROTECTED_DIRS = {
+    'sent-cards', 'card-events', 'feiyu-private-outbox', 'feiyu-private-results', 'case-streams',
     'desktop-delivery-queue',
     'backups',
     'business-evidence',
@@ -797,6 +799,52 @@ def _spawn_finalize_restart(
         raise
 
 
+def verify_staged_bundle(root, bridge_files, changed_relpaths, *, staged_exe=None):
+    """Compile the complete proposed source tree before the first installation write."""
+    import bridge_control
+    with tempfile.TemporaryDirectory(prefix='feiyu-preflight-') as tmp:
+        stage = Path(tmp) / 'bridge'
+        stage.mkdir()
+        for folder, dirs, files in os.walk(root):
+            dirs[:] = [d for d in dirs if not d.startswith('.') and d.lower() not in PROTECTED_DIRS]
+            for name in files:
+                src = Path(folder) / name
+                rel = src.relative_to(root)
+                if not src.is_symlink() and is_safe_source_relpath(rel.as_posix()):
+                    dest = stage / rel
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(src, dest)
+        for rel, data in bridge_files.items():
+            if not is_safe_source_relpath(rel):
+                raise ValueError('invalid preflight source')
+            dest = stage / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(data)
+        env = {**os.environ, 'PYTHONPYCACHEPREFIX': str(Path(tmp) / 'cache')}
+        def check(args):
+            proc = subprocess.run(args, cwd=stage, env=env, capture_output=True, timeout=120,
+                                  creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+            if proc.returncode:
+                raise ValueError((proc.stderr or proc.stdout).decode('utf-8', 'replace')[-1600:])
+        files = sorted(p for p in stage.rglob('*') if p.is_file())
+        python = [str(p.relative_to(stage)) for p in files if p.suffix.lower() == '.py']
+        for idx in range(0, len(python), 64):
+            check([sys.executable, '-m', 'py_compile', *python[idx:idx+64]])
+        node = str(bridge_control.NODE) if Path(bridge_control.NODE).is_file() else shutil.which('node')
+        for source in files:
+            if source.suffix.lower() in ('.js','.cjs','.mjs'):
+                if not node:
+                    raise ValueError('node not found for syntax verification')
+                check([node, '--check', str(source)])
+        if os.name == 'nt' and 'WecomBridge.cs' in changed_relpaths and find_csc_exe():
+            exe = stage / STAGED_TRAY_EXE
+            res = compile_tray_exe(stage, exe)
+            if not res['compiled']:
+                raise ValueError(res['error'])
+            if staged_exe:
+                shutil.copyfile(exe, staged_exe)
+
+
 def apply_update(
     root: Path = ROOT,
     *,
@@ -845,6 +893,13 @@ def apply_update(
                 continue
             to_write.append((rel_posix, payload))
 
+        prebuilt = tmp_dir / STAGED_TRAY_EXE
+        try:
+            if target_version and normalize_version(remote_manifest.get('version')) != normalize_version(target_version):
+                raise ValueError('release manifest version differs from requested version')
+            verify_staged_bundle(root, source_files, {rel for rel, _ in to_write}, staged_exe=prebuilt)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            return {'ok': False, 'updated': False, 'error': str(exc)}
         stamp = datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')
         backup_dir = root / 'backups' / f'pre-update-{old_ver}-to-{new_ver}-{stamp}'
         backup_created = False
@@ -876,7 +931,11 @@ def apply_update(
         staged_exe_name = ''
         if compile_tray and cs_changed and (root / 'WecomBridge.cs').is_file():
             staged_path = root / STAGED_TRAY_EXE
-            comp = compile_tray_exe(root, staged_path)
+            if prebuilt.is_file():
+                os.replace(prebuilt, staged_path)
+                comp = {'compiled': True}
+            else:
+                comp = compile_tray_exe(root, staged_path)
             tray_rebuilt = bool(comp.get('compiled'))
             compile_error = str(comp.get('error') or '')
             if tray_rebuilt:

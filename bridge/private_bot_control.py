@@ -75,15 +75,25 @@ def _atomic_json(path, payload):
         tmp.unlink(missing_ok=True)
 
 
-def _send_ipc(root, payload, timeout=25.0):
+def _send_ipc(root, payload, timeout=25.0, *, channel="private_bot"):
     root = Path(root)
-    st = status(root)
-    if not st['authenticated']:
-        return {'success': False, 'errcode': -2, 'errmsg': 'private_bot_not_authenticated'}
+    if channel == 'feiyu':
+        from win_runtime import read_json_retry
+        st = read_json_retry(root / 'status.json')
+        authenticated = bridge_control.live(st) and st.get('state') == 'authenticated'
+        out_dir, res_dir = 'feiyu-private-outbox', 'feiyu-private-results'
+    else:
+        st = status(root)
+        authenticated = st['authenticated']
+        out_dir, res_dir = OUTBOX_DIR, RESULTS_DIR
+    if not authenticated:
+        return {'success': False, 'errcode': -2, 'errmsg': channel + '_not_authenticated'}
+    if payload.get('kind') in ('template_card', 'stream') and st.get('card_ipc_version') != 1:
+        return {'success': False, 'errcode': -6, 'errmsg': 'receiver_card_ipc_not_available'}
     req_id = 'pb_' + secrets.token_hex(10)
     payload = {**payload, 'req_id': req_id}
-    outbox = root / OUTBOX_DIR
-    results = root / RESULTS_DIR
+    outbox = root / out_dir
+    results = root / res_dir
     outbox.mkdir(parents=True, exist_ok=True)
     results.mkdir(parents=True, exist_ok=True)
     _atomic_json(outbox / f'{req_id}.json', payload)
@@ -108,6 +118,51 @@ def send_markdown(root, chatid, text, *, timeout=25.0):
     if not chatid:
         chatid = owner_ws_userid(root)
     return _send_ipc(root, {'kind': 'markdown', 'chatid': str(chatid), 'text': str(text)}, timeout=timeout)
+
+
+def send_template_card(root, chatid, template_card, *, timeout=25.0):
+    if not chatid:
+        chatid = owner_ws_userid(root)
+    if not isinstance(template_card, dict) or not template_card.get('card_type'):
+        return {'success': False, 'errcode': -10, 'errmsg': 'invalid_template_card'}
+    return _send_ipc(
+        root,
+        {'kind': 'template_card', 'chatid': str(chatid), 'template_card': template_card},
+        timeout=timeout,
+    )
+
+
+def send_stream(
+    root,
+    msgid,
+    stream_id,
+    content,
+    *,
+    finish=False,
+    with_card=False,
+    template_card=None,
+    feedback=None,
+    msg_item=None,
+    timeout=25.0,
+):
+    if not msgid or not stream_id:
+        return {'success': False, 'errcode': -11, 'errmsg': 'stream_msgid_or_id_missing'}
+    payload = {
+        'kind': 'stream',
+        'msgid': str(msgid),
+        'stream_id': str(stream_id),
+        'content': str(content or ''),
+        'finish': bool(finish),
+    }
+    if with_card or template_card is not None:
+        payload['with_card'] = True
+    if template_card is not None:
+        payload['template_card'] = template_card
+    if feedback is not None:
+        payload['feedback'] = feedback
+    if msg_item is not None:
+        payload['msg_item'] = msg_item
+    return _send_ipc(root, payload, timeout=timeout)
 
 
 def ask_owner(root, thread_id, text, *, title='', chatid='', dry_run=False, timeout=25.0,
@@ -163,7 +218,7 @@ def _ask_owner(root, thread_id, text, *, title='', chatid='', dry_run=False, opt
     res = send_markdown(root, target, prep['full_text'], timeout=timeout)
     registered = False
     if res.get('success') or res.get('errcode') == -3:
-        agent_relay.register_ask(
+        ask = agent_relay.register_ask(
             root,
             thread_id=prep['thread_id'],
             body=prep['full_text'],
@@ -176,6 +231,9 @@ def _ask_owner(root, thread_id, text, *, title='', chatid='', dry_run=False, opt
             bot_channel='private_bot', options=options,
         )
         registered = True
+        if options and res.get('success'):
+            import interactive_cards
+            interactive_cards.offer_ask(root, 'private_bot', target, ask, options)
     return {
         **res,
         'chatid': target,

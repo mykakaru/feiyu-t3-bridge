@@ -1,6 +1,12 @@
 """Offline unit tests for bridge_updater.py and update settings persistence."""
 from __future__ import annotations
 
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.insert(0, str(_Path(__file__).resolve().parent.parent / "bridge"))
+import os as _os
+_os.environ.setdefault("FEIYU_CLI_OWNER", "fixture_owner_cli")
+
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
@@ -64,6 +70,56 @@ class TestBridgeUpdater(unittest.TestCase):
 
     def tearDown(self):
         self._tmp.cleanup()
+
+    def test_bad_bundle_never_writes_target(self):
+        import os
+        for filename, body in [('broken.py','if :'),('broken.cjs','let x = ;'),('WecomBridge.cs','class {')]:
+            if filename.endswith('.cs') and (os.name != 'nt' or not bridge_updater.find_csc_exe()):
+                continue
+            with self.subTest(file=filename), tempfile.TemporaryDirectory() as temp:
+                release = Path(temp)/'release.zip'
+                _make_release_zip(release,{'bridge/version.json':'{"version":"1.2.0"}',
+                    'bridge/bridge_daemon.py':'# proposed', 'bridge/panel_backend.py':'# proposed',
+                    'bridge/'+filename:body})
+                before={p.relative_to(self.root):p.read_bytes() for p in self.root.rglob('*') if p.is_file()}
+                result=bridge_updater.apply_update(self.root,local_zip_path=release,restart_services=False)
+                self.assertFalse(result['ok'])
+                self.assertFalse(result['updated'])
+                self.assertTrue(result['error'])
+                self.assertEqual(before,{p.relative_to(self.root):p.read_bytes() for p in self.root.rglob('*') if p.is_file()})
+
+    def test_phone_update_preflight_error_and_reload_pid(self):
+        import os
+        import time
+        from unittest.mock import patch
+        import focus_chat, bridge_daemon
+        from identity import CLI_OWNER
+        snap={'update_available':True,'last_check_ok':True,'latest_version':'1.2.0','current_version':'1.1.0',
+              'latest_notes':'测试','latest_zipball_url':'https://example.invalid/release'}
+        path=self.root/'post-update-notice.json'
+        with patch.object(bridge_updater,'check_for_updates',return_value=snap), patch.object(focus_chat,'send_markdown_chunked') as send:
+            with patch('interactive_cards.offer') as offer:
+                focus_chat._handle_update_command(self.root,{'owner_chat':CLI_OWNER,'arg':'check'})
+                self.assertEqual(offer.call_args.args[1],'bridge_update')
+            def fail(*args,**kwargs):
+                self.assertEqual(json.loads(path.read_text(encoding='utf-8'))['old_daemon_pid'],os.getpid())
+                return {'ok':False,'error':'broken.cjs'}
+            with patch.object(bridge_updater,'apply_update',side_effect=fail):
+                _, apply=focus_chat._handle_update_command(self.root,{'owner_chat':CLI_OWNER,'arg':'apply'})
+                apply()
+                self.assertFalse(path.exists())
+                self.assertIn('broken.cjs',send.call_args.args[-1])
+        notice=dict(owner_chat=CLI_OWNER,bot_channel='private_bot',created_at=time.time(),
+                    old_daemon_pid=os.getpid(),to_version=bridge_updater.read_local_version(self.root)['version'])
+        bridge_updater._atomic_write_json(path,notice)
+        with patch('private_bot_control.status',return_value={'authenticated':True}),patch('bridge_control.live',return_value=True),patch('private_bot_control.send_markdown',return_value={'success':True,'errcode':0}) as push:
+            self.assertFalse(bridge_daemon.flush_post_update_notice(self.root))
+            push.assert_not_called()
+            bridge_updater._atomic_write_json(self.root/'status.json',{'state':'authenticated'})
+            bridge_updater._atomic_write_json(path,dict(notice,old_daemon_pid=os.getpid()+1))
+            self.assertTrue(bridge_daemon.flush_post_update_notice(self.root))
+            self.assertFalse(path.exists())
+            push.assert_called_once()
 
     def test_version_comparison(self):
         self.assertEqual(bridge_updater.compare_versions('v1.1.0', '1.1.0'), 0)

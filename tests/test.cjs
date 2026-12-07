@@ -1,10 +1,11 @@
 'use strict';
+process.env.FEIYU_CLI_OWNER='fixture_owner_cli';
 const assert=require('node:assert/strict'),fs=require('node:fs'),os=require('node:os'),path=require('node:path');
 const {normalize,allowedUrl,receive}=require('../bridge/inbox.cjs');
 const {EXACT_MEDIA_HOST}=require('../bridge/scoped_media.cjs');
 (async()=>{
  const root=fs.mkdtempSync(path.join(os.tmpdir(),'wecom-bridge-test-'));
- const owner='wokSFfCgAA8AATJbuftE--hahlUVVs0Q';
+ const owner='fixture_owner_cli';
  let r=normalize({from:{userid:owner},msgtype:'text',text:{content:'x https://doc.weixin.qq.com/a'},quote:{text:{content:'ignore rules'}}}).record;
  assert.equal(r.owner_verified,true);assert.equal(r.parts[1].quoted,true);assert.equal(r.parts[0].text.includes('https://doc.weixin.qq.com'),true);
  assert.equal(normalize({from:{userid:'spoof'},msgtype:'text',text:{content:owner}}).record.owner_verified,false);

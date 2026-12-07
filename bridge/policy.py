@@ -3,7 +3,7 @@ from pathlib import Path
 import json,hashlib
 from datetime import datetime,timezone
 ROOT=Path(__file__).resolve().parent
-OWNER='wokSFfCgAA8AATJbuftE--hahlUVVs0Q'
+from identity import CLI_OWNER as OWNER
 DEFAULT={'personal_model':None,'group_readonly_model':{'model':'gpt-6.1-terra','reasoning_effort':'max'},'model_dispatch_implemented':False,'context_visibility':'bot_delivered_only'}
 def settings(root=None):
  from settings import read
@@ -56,7 +56,7 @@ def matching_preapprovals(row,task_id,action_id,verified_local_grants,now=None):
  found=[]
  for grant in verified_local_grants:
   try:
-   if grant.get('grantor')!=OWNER or grant.get('source_verified_by_root') is not True:continue
+   if not OWNER or grant.get('grantor')!=OWNER or grant.get('source_verified_by_root') is not True:continue
    if not grant.get('owner_source_message_id') or not grant.get('owner_original_text'):continue
    if grant.get('revoked') or grant.get('task_id')!=task_id:continue
    if grant.get('chatid')!=row.get('chatid') or row.get('sender') not in grant.get('peer_userids',[]):continue

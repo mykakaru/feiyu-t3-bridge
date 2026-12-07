@@ -27,7 +27,7 @@ SHORT_SELECTION = re.compile(
     re.I,
 )
 RESERVED_NEW_COMMAND = re.compile(
-    r'^(?:[@＠]大肥鱼[\s\u2005\u200b]*)?(?:【(?:看状态|看额度|开始收集|收集|合并|合批|收尾|结束|追加|追加任务|取消|取消任务|确认追加|确认取消|模型|回报|发布说明|补充说明|更新说明|删除说明|说明|直回|直发群|发群|改发|不发|忽略|跳过|无需处理|新任务|新指令|新开)|(?:新开|新任务|新指令)\s*[：:])',
+    r'^(?:[@＠]大肥鱼[\s\u2005\u200b]*)?(?:【(?:看状态|看额度|看版本|开始收集|收集|合并|合批|收尾|结束|追加|追加任务|取消|取消任务|确认追加|确认取消|模型|回报|发布说明|补充说明|更新说明|删除说明|说明|直回|直发群|发群|改发|不发|忽略|跳过|无需处理|新任务|新指令|新开)|(?:新开|新任务|新指令)\s*[：:])',
     re.I,
 )
 
@@ -191,8 +191,13 @@ def open_question(c, case_id, *, thread_id, chat, sender, origin, reason, questi
     )
     from private_files import references
     embedded = {target for _, _, target in references(body)} if attachments else set()
-    for target in dict.fromkeys(a for a in (attachments or []) if isinstance(a, str) and a not in embedded):
-        if target.startswith('outputs/') and not any(ch in target for ch in '<>\r\n'):
+    for raw_target in dict.fromkeys(a for a in (attachments or []) if isinstance(a, str)):
+        target = raw_target.replace('\\', '/')
+        if target.startswith('./'):
+            target = target[2:]
+        if target in embedded:
+            continue
+        if target.lower().startswith('outputs/') and not any(ch in target for ch in '<>\r\n'):
             body += f'\n[断点附件](<{target}>)'
         else:
             body += '\n（附件路径无效，请使用 outputs/ 相对路径。）'

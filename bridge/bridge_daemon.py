@@ -208,6 +208,38 @@ def _startup_verify_and_reconnect(root):
     return report
 
 
+def flush_post_update_notice(root):
+    import private_bot_control
+    import bridge_updater
+    from identity import resolve
+    path = Path(root) / 'post-update-notice.json'
+    if not path.is_file():
+        return False
+    notice = _read_json(path)
+    age = time.time() - notice.get('created_at', 0)
+    if age > 600:
+        path.unlink(missing_ok=True)
+        return False
+    owner = notice.get('owner_chat')
+    if (age < 0 or notice.get('old_daemon_pid') == os.getpid() or notice.get('bot_channel') != 'private_bot'
+            or not owner or not resolve(root, owner)['is_owner'] or not private_bot_control.status(root).get('authenticated')):
+        return False
+    version = bridge_updater.read_local_version(root)['version']
+    if notice.get('to_version') != version:
+        return False
+    if not (Path(root) / 'stop.request').exists():
+        import bridge_control
+        rx = _read_json(Path(root) / 'status.json')
+        if not bridge_control.live(rx) or rx.get('state') != 'authenticated':
+            return False
+    text = f'✅ **肥鱼桥热重载完成**\n当前运行版本：`v{version}` · 守护 PID：`{os.getpid()}` · 私聊与群通道检查已就绪。'
+    res = private_bot_control.send_markdown(root, owner, text)
+    if res.get('success') and not res.get('errcode'):
+        path.unlink(missing_ok=True)
+        return True
+    return False
+
+
 def run(root=ROOT):
     root = Path(root).resolve()
     _configure_logging(root)
@@ -225,6 +257,9 @@ def run(root=ROOT):
         def request_reconcile():
             wake_reconcile.set()
 
+        import focus_chat, engine_router
+        (root / 'card-events').mkdir(exist_ok=True)
+        card_watch = DirectorySignal(root / 'card-events', request_reconcile)
         queue_watch = DirectorySignal(root / 'queue', request_reconcile)
         media_watch = DirectorySignal(root / 'media-state', request_reconcile)
 
@@ -249,6 +284,7 @@ def run(root=ROOT):
                     't3_server_ok': t3_st['ok'],
                     't3_server_reason': t3_st['reason'],
                     'private_bot_ok': pb_ok,
+                    'antigravity_sidecar_ok': engine_router.antigravity_available(root)[0],
                     'error': error,
                 }
                 if startup_check:
@@ -303,8 +339,10 @@ def run(root=ROOT):
                         stopped.set()
                         return
                     if _read_json(root / RELOAD_FILE).get('pid') == os.getpid():
+                        (root / RELOAD_FILE).unlink(missing_ok=True)
                         stopped.set()
                         return
+                    flush_post_update_notice(root)
                     if time.monotonic() >= next_watch_check and not (root / 'watchdog.stop').exists():
                         next_watch_check = time.monotonic() + 8.0
                         host_env = dict(os.environ)
@@ -354,9 +392,12 @@ def run(root=ROOT):
 
         import status_board
         import quota_board
+        import version_board
         worker_specs = [
+            ('feiyu-focus-chat', focus_chat.serve, (stopped, root)),
             ('feiyu-status-board', status_board.serve, (stopped, root)),
             ('feiyu-quota-board', quota_board.serve, (stopped, root)),
+            ('feiyu-version-board', version_board.serve, (stopped, root)),
             ('feiyu-reconcile', reconcile_loop, ()),
             ('feiyu-t3-dispatch', t3_dispatch.serve, (stopped, root, request_reconcile)),
             ('feiyu-chat-feedback', chat_feedback.serve, (stopped, root, None, None)),
@@ -399,6 +440,8 @@ def run(root=ROOT):
             wake_reconcile.set()
             chat_feedback.changed.set()
             t3_dispatch.wake(root)
+            card_watch.close()
+            focus_chat.wake_event.set()
             queue_watch.close()
             media_watch.close()
             for w in workers.values():

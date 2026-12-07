@@ -1,8 +1,9 @@
+
 import sys as _sys
 from pathlib import Path as _Path
-_BRIDGE_DIR = str(_Path(__file__).resolve().parent.parent / 'bridge')
-if _BRIDGE_DIR not in _sys.path:
-    _sys.path.insert(0, _BRIDGE_DIR)
+_sys.path.insert(0, str(_Path(__file__).resolve().parent.parent / "bridge"))
+import os as _os
+_os.environ.setdefault("FEIYU_CLI_OWNER", "fixture_owner_cli")
 from contextlib import closing
 from datetime import datetime, timezone
 import json
@@ -195,7 +196,7 @@ class ContextWatchTests(unittest.TestCase):
     def test_fidelity_upgrades_survive_rename_switch_and_archive(self):
         path = self.session(title='ARC search U4 逆向 视频帧率')
         self.assertEqual(self.row()['classification'],'unknown')
-        self.db.execute("update orchestration_v2_projection_threads set title='Wiki 桥接'")
+        self.db.execute("update orchestration_v2_projection_threads set title='iWiki 桥接'")
         self.assertEqual(self.row()['classification'],'standard')
         path.write_bytes(line(dict(type='PLANNER_RESPONSE',tool_calls=[
             dict(name='run_command',args={'cmd':'Get-Content skills/jump-design/SKILL.md'})])))
@@ -220,7 +221,7 @@ class ContextWatchTests(unittest.TestCase):
             self.assertEqual(watch._grade(mode,used,window,idle)[2],expected)
 
     def test_latest_run_and_small_window_drive_live_grade(self):
-        path = self.session(driver='codex',title='Wiki')
+        path = self.session(driver='codex',title='iWiki')
         with path.open('ab') as f:
             f.write(token(50000,30000,50000))
         self.db.execute("update orchestration_v2_projection_threads set updated_at='2025-01-01T00:00:00Z'")
@@ -243,8 +244,12 @@ class ContextWatchTests(unittest.TestCase):
         self.assertEqual(render(entries),bare)
         entries['b'] = dict(risk_level='watch',used_tokens=380000,classification='protected')
         entries['c'] = dict(risk_level='high_cold_risk',used_tokens=180000,context_window=258400)
-        self.assertEqual(render(entries),bare.decode().replace('[B]  · b\n    状态：运行中','[B]  · b\n    状态：运行中 [380K·保护]')
-                         .replace('[C]  · c\n    状态：运行中','[C]  · c\n    状态：运行中 [180K/258K·冷风险]').encode())
+        expected = bare.decode()
+        for title, badge in [('b', '380K·保护'), ('c', '180K/258K·冷风险')]:
+            row = f' · {title}\n    状态：运行中'
+            self.assertEqual(expected.count(row), 1)
+            expected = expected.replace(row, f'{row} [{badge}]')
+        self.assertEqual(render(entries), expected.encode())
         path = self.root / watch.STATUS
         for raw in (None,b'[',b'[]',b'{"threads":true}'):
             if raw:

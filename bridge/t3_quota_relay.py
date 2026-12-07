@@ -243,7 +243,7 @@ def build_checkpoint_prompt(root, source, runtime, messages, target, hop, *, wor
     roles = {
         'first_responder_commander': '你是接棒第一负责人。核实已有成果，直接继续规划、视觉或文档工作。复杂实现可写完整规格，按原授权委派 Codex。',
         'cross_pool_executor': '上一个模型池配额已耗尽。视频和音频按实际能力使用 codex-video-perception / analyze-local-media，继续可验证的工程与文档工作，纯观感签收留待 Gemini 恢复。',
-        'cross_pool_commander': 'Codex 配额已耗尽。Gemini 无 Codex @oai/sky 桌面控制，使用已授权的 Route 2 或标出 GUI 阻塞。',
+        'cross_pool_commander': 'Codex 配额已耗尽。Gemini 无 Codex @oai/sky 桌面控制，大视频在第 2 级无法执行时仅可在能按完整段落拆至 2~3 段（最多 3 段、单段 ≤19 MB）时走第 3 级 Bot 交付；拆不出 3 段以内禁止硬拆，保留本地原片并在断点报备主人原地待命。',
     }
     workspace = source.get('worktreePath') or source.get('workspace_root')
     git_state = '未取得 Git 状态'

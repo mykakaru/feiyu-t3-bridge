@@ -5,19 +5,16 @@ const path = require('node:path');
 const {createRequire} = require('node:module');
 const root = process.argv[2];
 if (!root) throw new Error('Missing receiver runtime directory');
-const os = require('node:os');
-const localPkg = path.join(__dirname, 'package.json');
-const envPkg = process.env.WECOM_SDK_PACKAGE_JSON;
-const homeSdk = path.join(os.homedir(), 'AppData', 'Local', 'wecom-aibot-receiver', 'package.json');
-const sdkPkg = [envPkg, localPkg, homeSdk].find(p => p && fs.existsSync(p)) || localPkg;
-const sdkRequire = createRequire(sdkPkg);
+const cardIpc = require('./card_ipc.cjs');
+const cardCache = cardIpc.createCache(root);
+const sdkRequire = createRequire(cardIpc.sdkPackage());
 const {WSClient} = sdkRequire('@wecom/aibot-node-sdk');
 const statePath = path.join(root, 'status.json');
 const stopPath = path.join(root, 'stop.request');
 const inboxPath = path.join(root, 'inbox.jsonl');
 const stamp = () => new Date().toISOString();
 const heartbeatMs = 1000;
-let state = {pid:process.pid, version:'0.2', started_at:stamp(), state:'starting', received:0, auto_reply:false, root_delivery:'not_connected'};
+let state = {pid:process.pid, card_ipc_version:1, version:'0.2', started_at:stamp(), state:'starting', received:0, auto_reply:false, root_delivery:'not_connected'};
 let client, closing = false, secrets = [];
 function clean(value) {
   let s = String(value);
@@ -91,7 +88,9 @@ function drainOutbox(){
 const {MessageWorkers}=require('./message_workers.cjs');
 const mediaWorkers=new MessageWorkers(3);
 const {downloadInWorker}=require('./media_download_worker.cjs');
+const drainOwnerCards = cardIpc.ownerOutbox(root, cardCache);
 function record(kind,frame){
+ if(kind === 'event' && !closing) void cardIpc.recordEvent(root, 'feiyu', client, frame, cardCache).catch(() => status({last_processing_error:'card_event_failed'}));
  if(kind!=='message'||closing)return;
  let queued;try{queued=stage(root,frame.body||{},true);}catch{status({last_processing_error:'inbox_durable_stage_failed'});return;}
  if(queued.duplicate||queued.ignored)return;
@@ -153,7 +152,7 @@ process.stdin.on('end',()=>{
   setTimeout(()=>{if(!state.authenticated_at) status({waiting_for_network_or_auth:true});},30000).unref();
   setInterval(()=>{
     if(fs.existsSync(stopPath)) {fs.unlinkSync(stopPath);stop('local stop request');}
-    else {status();drainOutbox();}
+    else {status();drainOutbox();if(state.state==='authenticated') void drainOwnerCards(client).catch(() => status({last_processing_error:'card_outbox_failed'}));}
   },heartbeatMs);
 });
 status();

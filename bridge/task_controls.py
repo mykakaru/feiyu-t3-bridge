@@ -15,11 +15,14 @@ from identity import resolve
 PREFIX = re.compile(r'^(?:[@＠]大肥鱼[\s\u2005\u200b]*)?', re.I)
 COMMAND = re.compile(r'^【(追加(?:任务)?|取消(?:任务)?|确认追加|确认取消)】\s*(\S+)(?:\s+([\s\S]+))?$')
 RESERVED = re.compile(r'^【(?:追加(?:任务)?|取消任务|确认追加|确认取消)】|^【取消】\s*\S')
-RECEIPT_QUOTE = re.compile(r'^(?:已收到(?:确认)?|已收齐|思路同步|卡点同步)〔([0-9a-f]{7})〕', re.I)
+RECEIPT_QUOTE = re.compile(
+    r'^(?:Windows 接手 · [^\n]*\n)?(?:(?:追加|补发)?办理结果|已收到(?:确认)?|已收齐|思路同步|卡点同步)〔([0-9a-f]{7})〕',
+    re.I,
+)
 CLARIFY_CARD_QUOTE = re.compile(r'^(?:需要确认|断点确认|追问)〔([0-9a-f]{7})〕', re.I)
 OTHER_COMMAND = re.compile(
-    r'^(?:【(?:看状态|看额度|开始收集|收集|合并|合并处理|合批|开始合并|批量开始|合并开始|开始|收尾|结束|提交|完成|ok|要求|取消收集|'
-    r'答复|回复|确认回复|直回|直发群|改发|修改并发送|发布说明|补充说明|更新说明|删除说明|说明|进度|新任务|新指令|新开)(?:[\s：:】]|$)'
+    r'^(?:【(?:看状态|看额度|看版本|开始收集|收集|合并|合并处理|合批|开始合并|批量开始|合并开始|开始|收尾|结束|提交|完成|ok|要求|取消收集|'
+    r'答复|回复|确认回复|转交|传话|发给|直回|直发群|改发|修改并发送|发布说明|补充说明|更新说明|删除说明|说明|进度|新任务|新指令|新开)(?:[\s：:】]|$)'
     r'|(?:新开|新任务|新指令)\s*[：:])',
     re.I,
 )
@@ -49,7 +52,10 @@ def install(c):
         confirmed_mid TEXT)""")
     c.execute("""CREATE TABLE IF NOT EXISTS owner_task_controls(mid TEXT PRIMARY KEY, cid TEXT UNIQUE,
         target TEXT, action TEXT NOT NULL, body TEXT NOT NULL, result TEXT NOT NULL,
-        created REAL NOT NULL,dot_seen REAL, native_seen REAL)""")
+        created REAL NOT NULL,dot_seen REAL, native_seen REAL, steered_at REAL)""")
+    cols = {r[1] for r in c.execute('PRAGMA table_info(owner_task_controls)')}
+    if 'steered_at' not in cols:
+        c.execute('ALTER TABLE owner_task_controls ADD COLUMN steered_at REAL')
     c.execute('CREATE INDEX IF NOT EXISTS task_control_target ON owner_task_controls(target,created)')
 
 
@@ -346,6 +352,7 @@ def control_receipt(c,cid):
 
 
 def mailbox(c,root,cid):
+    install(c)
     rows=c.execute("""SELECT t.*,s.item,c.chat,c.sender FROM owner_task_controls t JOIN sources s ON s.mid=t.mid
         AND s.case_id=t.cid JOIN cases c ON c.id=t.target AND s.sender=c.sender
         AND (s.chat=c.chat OR (json_extract(s.item,'$.chattype')='single' AND s.chat=s.sender AND COALESCE(json_extract(s.item,'$.bot_channel'),'feiyu')='feiyu'))
@@ -353,6 +360,35 @@ def mailbox(c,root,cid):
     return [{'change_id':r['cid'],'action':r['action'],'text':r['body'],'state':r['result'],
              'dot_acknowledged':bool(r['dot_seen']),'native_acknowledged':bool(r['native_seen'])}
             for r in rows if owner_origin(root,json.loads(r['item']))]
+
+
+def unsteered_appends(c, root, cid):
+    """Return active append controls for `cid` not yet steered into the live T3 thread."""
+    install(c)
+    rows = c.execute(
+        """SELECT t.*,s.item,c.chat,c.sender FROM owner_task_controls t JOIN sources s ON s.mid=t.mid
+           AND s.case_id=t.cid JOIN cases c ON c.id=t.target AND s.sender=c.sender
+           AND (s.chat=c.chat OR (json_extract(s.item,'$.chattype')='single' AND s.chat=s.sender AND COALESCE(json_extract(s.item,'$.bot_channel'),'feiyu')='feiyu'))
+           WHERE t.target=? AND t.action='append'
+             AND t.result IN ('added_before_start','awaiting_checkpoint','reopened_followup')
+             AND t.native_seen IS NULL AND t.steered_at IS NULL
+           ORDER BY t.created,t.mid""",
+        (cid,),
+    )
+    return [
+        {'change_id': r['cid'], 'action': r['action'], 'text': r['body'], 'state': r['result']}
+        for r in rows if owner_origin(root, json.loads(r['item']))
+    ]
+
+
+def mark_steered(c, cid, change_ids, ts=None):
+    install(c)
+    now = time.time() if ts is None else ts
+    for ch_id in change_ids:
+        c.execute(
+            'UPDATE owner_task_controls SET steered_at=COALESCE(steered_at,?) WHERE target=? AND cid=?',
+            (now, cid, ch_id),
+        )
 
 
 def propose(c,root,cid,item,action,body):

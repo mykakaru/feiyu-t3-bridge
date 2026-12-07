@@ -10,12 +10,9 @@ const root = process.argv[2];
 if (!root) throw new Error('Missing receiver runtime directory');
 const botChannel = process.argv[3] || 'private_bot';
 
-const os = require('node:os');
-const localPkg = path.join(__dirname, 'package.json');
-const envPkg = process.env.WECOM_SDK_PACKAGE_JSON;
-const homeSdk = path.join(os.homedir(), 'AppData', 'Local', 'wecom-aibot-receiver', 'package.json');
-const sdkPkg = [envPkg, localPkg, homeSdk].find(p => p && fs.existsSync(p)) || localPkg;
-const sdkRequire = createRequire(sdkPkg);
+const cardIpc = require('./card_ipc.cjs');
+const cardCache = cardIpc.createCache(root);
+const sdkRequire = createRequire(cardIpc.sdkPackage());
 const {WSClient} = sdkRequire('@wecom/aibot-node-sdk');
 const {makeStatusWriter} = require('./status_writer.cjs');
 const {receive, stage, recoverInterrupted} = require('./inbox.cjs');
@@ -36,6 +33,7 @@ const stamp = () => new Date().toISOString();
 const heartbeatMs = 1000;
 let state = {
   pid: process.pid,
+  card_ipc_version: 1,
   bot_channel: botChannel,
   version: '1.0',
   started_at: stamp(),
@@ -79,6 +77,19 @@ function atomicWriteJson(target, obj) {
 }
 
 const mediaWorkers = new MessageWorkers(3);
+const inboundFrames = new Map();
+
+function cacheInboundFrame(msgid, frame) {
+  if (!msgid || !frame?.headers?.req_id) return;
+  const key = String(msgid);
+  if (inboundFrames.has(key)) inboundFrames.delete(key);
+  inboundFrames.set(key, {headers: {req_id: String(frame.headers.req_id)}});
+  while (inboundFrames.size > 150) {
+    const oldestKey = inboundFrames.keys().next().value;
+    inboundFrames.delete(oldestKey);
+  }
+}
+
 const inflightOutbox = new Set();
 let outboxDirty = true;
 
@@ -161,6 +172,41 @@ async function handleOutboxFile(file) {
       if (req.description) opts.description = String(req.description);
       result.stage = 'send';
       ack = await client.sendMediaMessage(String(req.chatid), mediaType, uploaded.media_id, opts);
+    } else if (req.kind === 'template_card') {
+      result.stage = 'send';
+      cardCache.put(req.template_card);
+      ack = await client.sendMessage(String(req.chatid), {
+        msgtype: 'template_card',
+        template_card: req.template_card,
+      });
+    } else if (req.kind === 'stream') {
+      result.stage = 'send';
+      const origFrame = inboundFrames.get(String(req.msgid || ''));
+      if (!origFrame) {
+        const err = new Error('stream_frame_not_found');
+        err.errcode = -6;
+        throw err;
+      }
+      const streamId = String(req.stream_id || '');
+      const content = String(req.content || '');
+      const finish = Boolean(req.finish);
+      if (req.with_card || req.template_card) {
+        if (req.template_card) cardCache.put(req.template_card);
+        ack = await client.replyStreamWithCard(origFrame, streamId, content, finish, {
+          msgItem: Array.isArray(req.msg_item) ? req.msg_item : undefined,
+          streamFeedback: req.feedback || undefined,
+          templateCard: req.template_card || undefined,
+        });
+      } else {
+        ack = await client.replyStream(
+          origFrame,
+          streamId,
+          content,
+          finish,
+          Array.isArray(req.msg_item) ? req.msg_item : undefined,
+          req.feedback || undefined,
+        );
+      }
     } else {
       result.stage = 'send';
       ack = await client.sendMessage(String(req.chatid), {
@@ -219,11 +265,13 @@ function record(kind, frame) {
   const body = frame?.body || {};
   if (kind === 'event') {
     const etype = body?.event?.eventtype || body?.eventtype || 'event';
+    void cardIpc.recordEvent(root, botChannel, client, frame, cardCache).catch(() => status({last_processing_error:'card_event_failed'}));
     const uid = body?.from?.userid || null;
     status({last_event_at: stamp(), last_event_type: String(etype), last_event_userid: uid});
     return;
   }
   if (kind !== 'message') return;
+  if (body.chattype === 'single' && cardIpc.verifiedOwner(root, body.from?.userid)) cacheInboundFrame(body.msgid, frame);
   let queued;
   try {
     queued = stage(root, body, true, botChannel);

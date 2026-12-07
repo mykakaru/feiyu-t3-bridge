@@ -205,10 +205,12 @@ def group_ack(c,root,row,visible):
     r=route(c,row['id'])
     if not r or r['origin_kind']!='group' or r['destination'] not in (
             'original','native_original','needs_destination','control',
-            OWNER_REVIEW,MEMBER_STATUS,OWNER_AUTHORIZATION,'conclusion_note','colleague_followup'):
+            OWNER_REVIEW,MEMBER_STATUS,OWNER_AUTHORIZATION,'conclusion_note','colleague_followup','version_board'):
         return False
     if not group_replies.is_group(root,item) or not group_replies.addressed_to_bot(item):
         return False
+    if r['destination']=='version_board':
+        return bool(group_replies.owner_mention(root,item))
     # Static zero-LLM conclusion notes and colleague follow-up receipts never depend on Dot.
     if r['destination'] in ('conclusion_note','colleague_followup'):
         return True
@@ -217,7 +219,7 @@ def group_ack(c,root,row,visible):
 
 def ack_text(c,row):
     route_row=route(c,row['id'])
-    if route_row and route_row['destination'] in (OWNER_REVIEW,MEMBER_STATUS,OWNER_AUTHORIZATION,'conclusion_note','colleague_followup'):
+    if route_row and route_row['destination'] in (OWNER_REVIEW,MEMBER_STATUS,OWNER_AUTHORIZATION,'conclusion_note','colleague_followup','version_board'):
         return row['body']
     if route_row and route_row['destination']=='control':
         from task_controls import control_receipt

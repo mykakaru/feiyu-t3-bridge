@@ -21,7 +21,7 @@ try {
     "}",
     "const orig = mod.createRequire; mod.createRequire = (p) => { const req=orig(p); if(!String(p).includes('wecom-aibot-receiver'))return req; return Object.assign((name)=>name==='@wecom/aibot-node-sdk'?{WSClient:Client}:req(name),req); };"
   ].join('\n'));
-  const child = spawnSync(process.execPath, ['--require',hook,path.join(__dirname,'wecom_receiver.cjs'),root], {
+  const child = spawnSync(process.execPath, ['--require',hook,path.join(__dirname,'../bridge/wecom_receiver.cjs'),root], {
     input:JSON.stringify({botId:'fixture',secret:'fixture'}), encoding:'utf8',timeout:12000,windowsHide:true
   });
   assert.equal(child.status,0,child.error?.message || child.stderr);

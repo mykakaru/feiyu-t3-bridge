@@ -1,4 +1,10 @@
 """Isolated tray preflight tests, with no WeCom input or network calls."""
+
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.insert(0, str(_Path(__file__).resolve().parent.parent / "bridge"))
+import os as _os
+_os.environ.setdefault("FEIYU_CLI_OWNER", "fixture_owner_cli")
 import json
 import os
 from pathlib import Path

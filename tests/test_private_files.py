@@ -1,9 +1,10 @@
 """Private file delivery regressions; only synthetic recipients/CLI calls and temporary roots."""
+
 import sys as _sys
 from pathlib import Path as _Path
-_BRIDGE_DIR = str(_Path(__file__).resolve().parent.parent / 'bridge')
-if _BRIDGE_DIR not in _sys.path:
-    _sys.path.insert(0, _BRIDGE_DIR)
+_sys.path.insert(0, str(_Path(__file__).resolve().parent.parent / "bridge"))
+import os as _os
+_os.environ.setdefault("FEIYU_CLI_OWNER", "fixture_owner_cli")
 import hashlib
 import json
 import os
@@ -487,7 +488,7 @@ class PrivateFiles(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, patch.object(files, "_compress_video") as compress_mock:
             with self.assertRaisesRegex(
                 files.FileIssue,
-                "跳过自动压制并保留本地原片.*第 2A 级.*send-desktop-video.*第 2B 级.*严禁使用 `gpt-6\\.2-sol`.*优先试 `gpt-6\\.1-sol`.*遍试所有可用 Codex 原生模型.*最多 3 段.*拆不出 3 段以内",
+                r"跳过自动压制并保留本地原片.*第 2A 级.*send-desktop-video.*第 2B 级.*严禁使用 `gpt-6\.2-sol`.*优先试 `gpt-6\.1-sol`.*最多 3 段.*拆不出 3 段以内",
             ):
                 files.prepare_deliverable(big_mp4, tmp)
             compress_mock.assert_not_called()
@@ -755,6 +756,195 @@ class PrivateFiles(unittest.TestCase):
         self.assertEqual(sent_msgs[0]["chat_id"], gchat)
         self.assertIn(f"附件《{video.name}》", sent_msgs[1]["markdown"]["content"])
         self.assertNotIn("outputs/", sent_msgs[1]["markdown"]["content"])
+
+    def test_private_bot_source_citations_hash_lines_and_no_outputs_never_false_fail(self):
+        import private_bot_control
+
+        cid = "w_no_outputs_citation_fix"
+        files.workspace(self.root, cid).mkdir(parents=True, exist_ok=True)
+        body = (
+            "1. 规范更新\n"
+            "- [operations-preferences.md](file:///C:/Users/fixture/.codex/skills/user-habits/references/operations-preferences.md#L70-L73)：已更新。\n"
+            "- [artifact-preferences.md](file:///C:/Users/fixture/.codex/skills/user-habits/references/artifact-preferences.md#L34) 与 "
+            "[SKILL.md](file:///C:/Users/fixture/.codex/skills/analyze-local-media/SKILL.md)：已同步。\n"
+            "- [ambiguity_gate.py](file:///C:/Users/fixture/Wecom%20Assistant/bridge/ambiguity_gate.py)：已修改。"
+        )
+        with business_queue.db(self.root, True) as c:
+            c.execute(
+                "INSERT INTO cases(id,chat,sender,at,epoch,category,updated,bot_channel) VALUES(?,?,?,'t',?,'work',?,'private_bot')",
+                (cid, CLI_OWNER, CLI_OWNER, time.time(), time.time()),
+            )
+            c.execute("INSERT INTO lanes(case_id,target,state,result) VALUES(?,'local','completed',?)", (cid, body))
+            c.execute("INSERT INTO request_routes VALUES(?,'original','private')", (cid,))
+            c.execute("INSERT INTO chat_receipts(case_id,phase,state,due) VALUES(?,'final','ready',0)", (cid,))
+
+        sent_md = []
+        sent_files = []
+        with patch.object(private_bot_control, "status", return_value={"authenticated": True}), \
+             patch.object(private_bot_control, "send_file", side_effect=lambda *a, **kw: sent_files.append(a) or {"success": True, "errcode": 0}), \
+             patch.object(private_bot_control, "send_markdown", side_effect=lambda r, t, md: sent_md.append(md) or {"success": True, "errcode": 0}):
+            self.assertTrue(chat_feedback.deliver_one(self.root, self.cli))
+
+        self.assertEqual(sent_files, [])
+        self.assertEqual(len(sent_md), 1)
+        out = sent_md[0]
+        self.assertNotIn("附件未交付", out)
+        self.assertNotIn("源文件不在本事项的交付目录", out)
+        self.assertIn("operations-preferences.md（L70-L73）", out)
+        self.assertIn("artifact-preferences.md（L34）", out)
+        self.assertIn("SKILL.md", out)
+        self.assertIn("ambiguity_gate.py", out)
+        with business_queue.db(self.root) as c:
+            self.assertEqual(c.execute("SELECT state FROM chat_receipts WHERE case_id=? AND phase='final'", (cid,)).fetchone()[0], "accepted")
+
+    def test_mixed_outputs_deliverable_and_code_citations(self):
+        import private_bot_control
+
+        body = (
+            f"已修改 [ambiguity_gate.py](file:///C:/Users/fixture/Wecom%20Assistant/bridge/ambiguity_gate.py#L320) "
+            f"与 [SKILL.md](file:///C:/Users/fixture/.codex/skills/user-habits/SKILL.md)，"
+            f"并生成交付件 [attachment](<outputs/{self.path.name}>)。"
+        )
+        with business_queue.db(self.root, True) as c:
+            c.execute("INSERT INTO cases(id,chat,sender,at,epoch,category,updated,bot_channel) VALUES(?,?,?,'t',?,'work',?,'private_bot')",
+                      (self.cid, CLI_OWNER, CLI_OWNER, time.time(), time.time()))
+            c.execute("INSERT INTO lanes(case_id,target,state,result) VALUES(?,'local','completed',?)", (self.cid, body))
+            c.execute("INSERT INTO request_routes VALUES(?,'original','private')", (self.cid,))
+            c.execute("INSERT INTO chat_receipts(case_id,phase,state,due) VALUES(?,'final','ready',0)", (self.cid,))
+
+        sent_md, sent_files = [], []
+        with patch.object(private_bot_control, "status", return_value={"authenticated": True}), \
+             patch.object(private_bot_control, "send_file", side_effect=lambda r, t, p, **kw: sent_files.append(Path(p).name) or {"success": True, "errcode": 0}), \
+             patch.object(private_bot_control, "send_markdown", side_effect=lambda r, t, md: sent_md.append(md) or {"success": True, "errcode": 0}):
+            self.assertTrue(chat_feedback.deliver_one(self.root, self.cli))
+
+        self.assertEqual(sent_files, [self.path.name])
+        self.assertEqual(len(sent_md), 1)
+        self.assertNotIn("附件未交付", sent_md[0])
+        self.assertIn("ambiguity_gate.py（L320）", sent_md[0])
+        self.assertIn("SKILL.md", sent_md[0])
+        self.assertIn(f"附件《{self.path.name}》", sent_md[0])
+
+    def test_private_bot_missing_output_strips_delivery_claim_and_fits_size_limit(self):
+        import private_bot_control
+
+        long_body = "核查完成。\n文件已送达 [缺失文件](<outputs/missing.pdf>)\n" + ("说" * 6900)
+        with business_queue.db(self.root, True) as c:
+            c.execute("INSERT INTO cases(id,chat,sender,at,epoch,category,updated,bot_channel) VALUES(?,?,?,'t',?,'work',?,'private_bot')",
+                      (self.cid, CLI_OWNER, CLI_OWNER, time.time(), time.time()))
+            c.execute("INSERT INTO lanes(case_id,target,state,result) VALUES(?,'local','completed',?)", (self.cid, long_body))
+            c.execute("INSERT INTO request_routes VALUES(?,'original','private')", (self.cid,))
+            c.execute("INSERT INTO chat_receipts(case_id,phase,state,due) VALUES(?,'final','ready',0)", (self.cid,))
+
+        sent_md = []
+        with patch.object(private_bot_control, "status", return_value={"authenticated": True}), \
+             patch.object(private_bot_control, "send_markdown", side_effect=lambda r, t, md: sent_md.append(md) or {"success": True, "errcode": 0}):
+            self.assertTrue(chat_feedback.deliver_one(self.root, self.cli))
+
+        self.assertEqual(len(sent_md), 1)
+        self.assertIn("附件交付未完成", sent_md[0])
+        self.assertNotIn("文件已送达", sent_md[0])
+        self.assertLessEqual(len(sent_md[0].encode("utf-8")), 20480)
+
+    def test_t3_owner_private_override_delivers_plain_text_answer_instead_of_unverified_stub(self):
+        import group_replies
+
+        gchat = "wrk_fixture_group_02xxxx"
+        cid = "w_owner_private_t3_plain"
+        work_dir = files.workspace(self.root, cid)
+        work_dir.mkdir(parents=True, exist_ok=True)
+        item = {
+            "msgid": cid,
+            "sender": CLI_OWNER,
+            "chatid": gchat,
+            "chattype": "group",
+            "direct": "@大肥鱼 【回报：本人私聊】查一下 [foo.py](file:///C:/repo/foo.py#L12)",
+            "received_at": "2026-12-04T02:00:00Z",
+            "parts": [{"type": "text", "text": "@大肥鱼 【回报：本人私聊】查一下"}],
+            "attachments": [],
+        }
+        grant = group_replies.describe(self.root, item)
+        manifest = {
+            "case_id": cid,
+            "anchor_msgid": cid,
+            "chatid": gchat,
+            "sender": CLI_OWNER,
+            "group_reply": grant,
+            "return_route": "owner_private",
+            "members": [{"msgid": cid, "chatid": gchat, "chattype": "group", "sender": CLI_OWNER, "direct": item["direct"], "quotes": []}],
+        }
+        plain_result = "已完成排查，关键点在 [foo.py](file:///C:/repo/foo.py#L12)。"
+        with business_queue.db(self.root, True) as c:
+            c.execute("INSERT INTO cases(id,chat,sender,anchor,mode,at,epoch,category,frozen,updated) VALUES(?,?,?,?,'t3','t',?,'work',?,?)",
+                      (cid, gchat, CLI_OWNER, cid, time.time(), json.dumps({"manifest": manifest}, ensure_ascii=False), time.time()))
+            c.execute("INSERT INTO sources(mid,chat,sender,epoch,case_id,item) VALUES(?,?,?,?,?,?)",
+                      (cid, gchat, CLI_OWNER, time.time(), cid, json.dumps(item, ensure_ascii=False)))
+            c.execute("INSERT INTO request_routes VALUES(?,'owner_private','group')", (cid,))
+            c.execute("INSERT INTO lanes(case_id,target,state,result) VALUES(?,'local','completed',?)", (cid, plain_result))
+            c.execute("INSERT INTO chat_receipts(case_id,phase,state,due) VALUES(?,'final','ready',0)", (cid,))
+
+        with patch.object(chat_feedback, "enabled", return_value=True):
+            self.assertTrue(chat_feedback.deliver_one(self.root, self.cli))
+        self.assertEqual(len(self.messages), 1)
+        sent = self.messages[0]["markdown"]["content"]
+        self.assertIn("已完成排查，关键点在 foo.py（L12）", sent)
+        self.assertNotIn("可公开的答复仍待核验", sent)
+
+    def test_private_append_final_delivers_outputs_and_strips_code_citations(self):
+        import private_bot_control
+
+        cid = self.cid
+        body = (
+            f"追加办理结果〔{cid[-7:]}〕\n"
+            f"已复核 [rule.md](file:///C:/repo/rule.md#L9)，附件：[附表](<outputs/{self.other.name}>)"
+        )
+        with business_queue.db(self.root, True) as c:
+            c.execute("INSERT INTO cases(id,chat,sender,at,epoch,category,updated,bot_channel) VALUES(?,?,?,'t',?,'work',?,'private_bot')",
+                      (cid, CLI_OWNER, CLI_OWNER, time.time(), time.time()))
+            c.execute("INSERT INTO request_routes VALUES(?,'original','private')", (cid,))
+            c.execute("INSERT INTO chat_receipts(case_id,phase,state,due,body) VALUES(?, 'append_final:c1', 'ready', 0, ?)", (cid, body))
+
+        sent_md, sent_files = [], []
+        with patch.object(private_bot_control, "status", return_value={"authenticated": True}), \
+             patch.object(private_bot_control, "send_file", side_effect=lambda r, t, p, **kw: sent_files.append(Path(p).name) or {"success": True, "errcode": 0}), \
+             patch.object(private_bot_control, "send_markdown", side_effect=lambda r, t, md: sent_md.append(md) or {"success": True, "errcode": 0}):
+            self.assertTrue(chat_feedback.deliver_one(self.root, self.cli))
+
+        self.assertEqual(sent_files, [self.other.name])
+        self.assertEqual(len(sent_md), 1)
+        self.assertIn("rule.md（L9）", sent_md[0])
+        self.assertIn(f"附件《{self.other.name}》", sent_md[0])
+        self.assertNotIn("附件未交付", sent_md[0])
+
+    def test_ambiguity_gate_header_surfaces_manifest_attachments(self):
+        import ambiguity_gate
+
+        work_dir = files.workspace(self.root, "w_att_header")
+        work_dir.mkdir(parents=True, exist_ok=True)
+        context = {
+            "case_id": "w_att_header",
+            "manifest": {
+                "case_id": "w_att_header",
+                "anchor_msgid": "m1",
+                "return_route": "original",
+                "members": [{
+                    "msgid": "m1",
+                    "direct": "看图查问题",
+                    "quotes": [],
+                    "attachments": [{
+                        "display_name": "截图.png",
+                        "type": "image",
+                        "state": "downloaded",
+                        "local_path": "C:/bridge/media/shot.bin",
+                        "quoted": False,
+                    }],
+                }],
+            },
+        }
+        header = ambiguity_gate._common_header(work_dir, context)
+        self.assertIn("主人随消息附带的媒体/文件", header)
+        self.assertIn("截图.png", header)
+        self.assertIn("C:/bridge/media/shot.bin", header)
 
 if __name__=="__main__":
     unittest.main()

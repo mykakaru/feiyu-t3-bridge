@@ -106,3 +106,10 @@ python bridge/private_bot_control.py ask --thread-id <T3_THREAD_ID> --text-file 
 1. 读取运行状态，优先选择无活跃重槽 worker 的窗口。
 2. 将当前守护 PID 写入 `daemon-reload.request` 的 `pid` 字段，让旧守护优雅退出（正在运行的 `t3_dispatch.py job` 由其独立子进程完成）。
 3. 确认旧 PID 退出后，由托盘或 `bridge_daemon.py start` 拉起单个新守护，并核查 `local-dispatch-status.json` 的心跳与槽位配置。
+
+
+## 交互与进度
+
+接收器先保存卡片回调并就地锁定界面。守护进程验证主人、私聊、机器人和原卡快照，在一个 SQLite 事务中消费卡片并排入业务队列。草稿沿用已审核的群投递和成功回执。专注会话按机器人和主人隔离，常规任务的流式回复由 case_streams 跟踪，失去原消息帧时回落到文字投递。
+
+更新器在临时目录叠加发布源码并预检 Python、JavaScript 和有变更的托盘源码。重载确认绑定原进程 PID 和目标版本；收件通道恢复后由新进程发送一次确认。

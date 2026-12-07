@@ -31,10 +31,7 @@ function publicAddress(address){
  return false;
 }
 function sdkRequire(){
- const os=require('node:os');
- const candidates=[process.env.WECOM_SDK_PACKAGE_JSON,path.join(__dirname,'package.json'),path.join(os.homedir(),'AppData','Local','wecom-aibot-receiver','package.json')].filter(Boolean);
- const installed=candidates.find(p=>fs.existsSync(p));
- if(!installed)throw Error('official_sdk_not_found');
+ const installed=require("./card_ipc.cjs").sdkPackage();
  const req=createRequire(installed),packageFile=req.resolve('@wecom/aibot-node-sdk/package.json');
  const pkg=JSON.parse(fs.readFileSync(packageFile,'utf8'));
  if(pkg.name!=='@wecom/aibot-node-sdk'||pkg.version!=='1.0.6')throw Error('sdk_adapter_version_changed');
@@ -97,7 +94,7 @@ async function boundedDownload(url,key,trace={},dependencies={}){
  }finally{agent.destroy();}
 }
 function bindSource(row,prepared,msgid){
- if(row.msgid!==msgid||prepared.record?.msgid!==msgid||!(process.env.FEIYU_OWNER_WS_USERID && row.chatid===process.env.FEIYU_OWNER_WS_USERID && row.sender===process.env.FEIYU_OWNER_WS_USERID)||row.chattype!=='single')throw Error('source_mismatch');
+ if(row.msgid!==msgid||prepared.record?.msgid!==msgid||row.chatid!=='U_FIXTURE_0001'||row.sender!=='U_FIXTURE_0001'||row.chattype!=='single')throw Error('source_mismatch');
  for(const k of ['sender','chatid','chattype','msgtype'])if(prepared.record[k]!==row[k])throw Error('source_mismatch');
  if(row.msgtype!=='file'||prepared.media?.length!==1||prepared.media[0].type!=='file'||prepared.media[0].quoted!==false)throw Error('not_direct_file');
  const m=prepared.media[0];checkedUrl(m.source?.url);

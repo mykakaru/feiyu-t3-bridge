@@ -47,8 +47,27 @@ LEGACY_TYPES = frozenset((".pdf .doc .docx .ppt .pptx .xls .xlsx .csv .tsv .md .
 PRIVATE_NAMES = {"agents.md", "request.txt", "result.txt", "events.jsonl", "manifest.json", "source.json",
                  "completion.json", "worker.json", "stderr.log", "task-control.json", "task-control-ack.json",
                  "task-navigation.json", "wecom-readback.json"}
-SOURCE_LINE = re.compile(r"^(?:file://)?(?:/?[a-z]:[/\\]|/(?:Users|home|mnt/data|tmp)/)"
-                         r"(?:.*[/\\])?(?P<location>[^/\\:\r\n]+\.[^/\\:\r\n]+:\d+(?::\d+)?)$", re.I)
+SOURCE_LINE = re.compile(
+    r"^(?:file://(?:localhost)?)?(?:/?[a-z]:[/\\]|/(?:Users|home|mnt/data|tmp)/)"
+    r"(?:.*[/\\])?(?P<filename>[^/\\:#\r\n]+\.[^/\\:#\r\n]+)"
+    r"(?:(?::(?P<colon>\d+(?::\d+)?))|(?:#L(?P<hash>\d+(?:C\d+)?(?:-L?\d+(?:C\d+)?)?)))$",
+    re.I,
+)
+EXTERNAL_DISK_FILE = re.compile(
+    r"^(?:file://(?:localhost)?)?(?P<disk>(?:/?[a-z]:[/\\]|/(?:Users|home|mnt/data|tmp)/)"
+    r"(?:.*[/\\])?(?P<filename>[^/\\:#\r\n]+))$",
+    re.I,
+)
+CODE_DOC_TYPES = frozenset(
+    ".py .md .txt .cjs .js .ts .tsx .jsx .json .toml .yaml .yml .cs .cpp .c .h .hpp "
+    ".ini .cfg .log .ps1 .sh .bat .cmd .uasset .umap .html .css .xml .sql".split()
+)
+BRIDGE_INTERNAL_FILES = PRIVATE_NAMES | {
+    "t3-response.json",
+    "escalated-prompt.txt",
+    "specialist-task.md",
+    "execution-proof.json",
+}
 DELIVERY_CLAIM = re.compile(r"(?:附件|原件|文件|卡片).{0,15}(?:已(?:经|成功)?(?:发送|发出|送达|交付|上传)|发送成功)|"
                             r"(?:已(?:经|成功)?(?:发送|发出|送达|交付|上传)|发送成功).{0,15}(?:附件|原件|文件|卡片)")
 
@@ -105,17 +124,111 @@ def references(text):
     return result
 
 
-def plain_source_citations(text):
-    """Keep editor line links readable in WeCom without offering their files."""
+def _is_under_work(work, disk_path):
+    if work is None or not disk_path:
+        return False
+    p_str = disk_path[1:] if re.match(r"^/[a-z]:[/\\]", disk_path, re.I) else disk_path
+    try:
+        return Path(p_str).resolve().is_relative_to(Path(work).resolve())
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
+def _is_outputs_target(dest):
+    norm = (dest or "").replace("\\", "/").lstrip("./").lower()
+    return norm.startswith("outputs/")
+
+
+def has_deliverable_files(work):
+    """Return True if the task workspace actually holds any deliverable file."""
+    if work is None:
+        return False
+    root = Path(work)
+    if not root.is_dir():
+        return False
+    outputs = root / "outputs"
+    if outputs.is_dir():
+        for item in outputs.rglob("*"):
+            if item.is_file() and not any(part.startswith(".") for part in item.relative_to(outputs).parts):
+                return True
+    for item in root.iterdir():
+        if not item.is_file():
+            continue
+        low = item.name.lower()
+        if low.startswith(".") or low in BRIDGE_INTERNAL_FILES or low.startswith(("resume-", "append-")):
+            continue
+        if item.suffix.lower() in LEGACY_TYPES:
+            return True
+    return False
+
+
+def has_deliverable_intent(work, text):
+    """Return True when workspace deliverables, outputs/ links, or delivery claims exist."""
+    if has_deliverable_files(work):
+        return True
+    body = str(text or "")
+    if DELIVERY_CLAIM.search(body):
+        return True
+    for _, _, dest in references(body):
+        if _is_outputs_target(dest) or _is_under_work(work, dest):
+            return True
+    return False
+
+
+def plain_source_citations(text, *, work=None):
+    """Keep editor line links and non-deliverable external citations readable in WeCom."""
+    delivering = has_deliverable_intent(work, text) if work is not None else (
+        bool(DELIVERY_CLAIM.search(text))
+        or any(_is_outputs_target(dest) for _, _, dest in references(text))
+    )
+
     def plain(match):
         if match['inline'] is None:
             return match[0]
-        target = local_target(match['angle'] or match['dest'] or '')
-        source = SOURCE_LINE.fullmatch(target or '')
-        if not source:
+        raw_dest = (match['angle'] or match['dest'] or '').strip()
+        if match['dest'] is not None:
+            raw_dest = re.sub(r"""\s+(?:"[^"]*"|'[^']*')$""", "", raw_dest)
+        target = local_target(raw_dest)
+        if not target:
             return match[0]
         label = re.match(r'!?\[((?:\\.|[^\]\r\n])*)\]', match[0])[1]
-        return f"{label}（{source['location']}）" if label else source['location']
+        source = SOURCE_LINE.fullmatch(target)
+        if source:
+            filename = source['filename']
+            if source['colon']:
+                loc = f"{filename}:{source['colon']}"
+                return f"{label}（{loc}）" if label else loc
+            frag = f"L{source['hash']}"
+            if label and filename.lower() in label.lower():
+                return f"{label}（{frag}）"
+            loc = f"{filename}#{frag}"
+            return f"{label}（{loc}）" if label else loc
+
+        ext = EXTERNAL_DISK_FILE.fullmatch(target)
+        if not ext:
+            return match[0]
+        disk = ext['disk']
+        filename = ext['filename']
+        disk_no_lead = disk[1:] if re.match(r"^/[a-z]:[/\\]", disk, re.I) else disk
+        if ".." in Path(disk_no_lead).parts or filename.lower() in PRIVATE_NAMES or _is_under_work(work, disk_no_lead):
+            return match[0]
+        line_start = text.rfind("\n", 0, match.start()) + 1
+        line_end = text.find("\n", match.end())
+        pre_clause = re.split(r"[，,。；;！!\n]", text[line_start:match.start()])[-1]
+        post_clause = re.split(r"[，,。；;！!\n]", text[match.end():None if line_end < 0 else line_end])[0]
+        local_ctx = pre_clause + " " + post_clause
+        if re.search(
+            r"附件|下载|交付|领取|原件|源文件|卡片|已(?:经|成功)?(?:发送|发出|送达|上传)|发送成功|\b(?:download|attachment)\b",
+            local_ctx,
+            re.I,
+        ):
+            return match[0]
+        suffix = Path(filename).suffix.lower()
+        if suffix in CODE_DOC_TYPES or (work is not None and not delivering):
+            if label and filename.lower() in label.lower():
+                return label
+            return f"{label}（{filename}）" if label else filename
+        return match[0]
 
     return TOKEN.sub(plain, text)
 
@@ -395,7 +508,7 @@ def prepare_deliverable(path, temp_dir, *, allow_image_as_file=True, allow_lossy
             raise FileIssue(
                 f"视频《{path.name}》（{src_mb:.1f} MB）超过企微 Bot 单文件 20 MB 上限；"
                 "按保原画策略已跳过自动压制并保留本地原片：第 1 级 Bot 直发不成后，请先走第 2A 级调用 `bridge_control.py send-desktop-video --file <原片> --group AI视频验收群` 经肥鱼托盘确定性直发；"
-                "若第 2A 级失败且建议回退，则立即走第 2B 级委派 Codex 原生模型经本人企微整段发至【视频验收群】（严禁使用 `gpt-6.2-sol`，优先试 `gpt-6.1-sol` 并遍试所有可用 Codex 原生模型）；"
+                "若第 2A 级失败且建议回退，则立即走第 2B 级委派 Codex 原生模型经本人企微整段发至【AI视频验收群】（严禁使用 `gpt-6.2-sol`，优先试 `gpt-6.1-sol` 并遍试所有可用 Codex 原生模型）；"
                 "直到第 2A/2B 均不管用（或遭遇锁屏/企微离线等全局不可抗力）时，再在生成端按完整段落拆为 2~3 段 ≤19 MB（最多 3 段）试 Bot；拆不出 3 段以内则暂停断点报备主人后原地待命"
             )
         compressed = _compress_video(path, temp_dir)

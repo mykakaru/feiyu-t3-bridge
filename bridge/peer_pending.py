@@ -27,7 +27,7 @@ MAX=96000
 class Refused(ValueError):pass
 def digest(data):return hashlib.sha256(data).hexdigest()
 def project_paths(text):
-    normalized=text.replace('\\','/').replace('Client/Projects/ExampleProject/','Client/Projects/ExampleProject/')
+    normalized=text.replace('\\','/').replace('C:/Example/Workspace/Client/Projects/ExampleProject/','Client/Projects/ExampleProject/')
     return list(dict.fromkeys(m.group(1) for m in PATH.finditer(normalized)))
 def requested_ops(text):
     verbs={'add':r'新增|添加|新建|创建|增删|增改|\b(?:add|create)\b','edit':r'修[改订]|调整|编辑|更改|改[为成动]|替换|增删改|增改|删改|\b(?:edit|modify|replace)\b','delete':r'删除|移除|增删|删改|删掉|\b(?:delete|remove)\b'}

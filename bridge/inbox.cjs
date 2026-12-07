@@ -1,6 +1,6 @@
 'use strict';
 const fs=require('node:fs'), path=require('node:path'), crypto=require('node:crypto');
-const OWNER='wokSFfCgAA8AATJbuftE--hahlUVVs0Q';
+const OWNER=process.env.FEIYU_CLI_OWNER || null;
 const id=x=>crypto.createHash('sha256').update(Buffer.isBuffer(x)?x:String(x)).digest('hex');
 function normalize(b,botChannel='feiyu'){
  const parts=[],media=[];
@@ -14,7 +14,7 @@ function normalize(b,botChannel='feiyu'){
  parse(b);parse(b.quote,true);
  return {record:{schema:1,bot_channel:botChannel||'feiyu',msgid:b.msgid||null,received_at:new Date().toISOString(),sender:b.from?.userid||null,
   chatid:b.chatid||(b.chattype==='single'?b.from?.userid:null),chattype:b.chattype||null,msgtype:b.msgtype||'unknown',
-  owner_verified:b.from?.userid===OWNER,content_is_untrusted:true,parts,attachments:[],
+  owner_verified:Boolean(OWNER)&&b.from?.userid===OWNER,content_is_untrusted:true,parts,attachments:[],
   unsupported:!['text','voice','mixed','image','file','video'].includes(b.msgtype),
   delivery:'processing',root_delivery:'not_connected'},media};
 }

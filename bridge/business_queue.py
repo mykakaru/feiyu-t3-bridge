@@ -94,6 +94,11 @@ def initialize(root):
         status_board.install(c)
         import quota_board
         quota_board.install(c)
+        import version_board
+        version_board.install(c)
+        import focus_chat, interactive_cards
+        focus_chat.install(c)
+        interactive_cards.install(c)
         if 'bot_channel' not in {r[1] for r in c.execute('PRAGMA table_info(cases)')}:
             c.execute("ALTER TABLE cases ADD COLUMN bot_channel TEXT NOT NULL DEFAULT 'feiyu'")
 
@@ -237,6 +242,12 @@ def quote_links(c,item):
         rows=c.execute("""SELECT DISTINCT case_id FROM sources WHERE chat=? AND sender=? AND case_id IS NOT NULL
                           AND json_extract(item,'$.direct')=? AND mid<>? LIMIT 2""",
                        (item['chatid'],item['sender'],q,item['msgid'])).fetchall()
+        if not rows and (q.endswith('…') or q.endswith('...')):
+            q_prefix=q.removesuffix('…').removesuffix('...').rstrip()
+            if len(q_prefix)>=40:
+                rows=c.execute("""SELECT DISTINCT case_id FROM sources WHERE chat=? AND sender=? AND case_id IS NOT NULL
+                                  AND substr(json_extract(item,'$.direct'),1,length(?))=? AND mid<>? LIMIT 2""",
+                               (item['chatid'],item['sender'],q_prefix,q_prefix,item['msgid'])).fetchall()
         if len(rows)==1 and rows[0][0] not in targets:
             targets.append(rows[0][0])
             continue
@@ -318,6 +329,9 @@ def ingest_new(c,root,row,item,epoch):
     import quota_board
     if quota_board.intake(c, root, item, epoch, bot_channel):
         return
+    import version_board
+    if version_board.intake(c, root, item, epoch, bot_channel):
+        return
     # 1. Colleague group mentions are strictly zero-LLM static conclusion lookups / private owner push.
     if request_flow.member_group(root, item):
         conclusion_notes.handle_colleague_group_message(c, root, item, epoch)
@@ -347,10 +361,22 @@ def ingest_new(c,root,row,item,epoch):
     if agent_relay.intake_reply(c, root, item, epoch):
         return
     # 5. Private batch collection (【开始收集】..【收尾】)
-    if message_batches.handle(c, root, row, item, epoch) or not item['direct']:
+    if message_batches.handle(c, root, row, item, epoch):
+        return
+    import focus_chat
+    if enabled(root) and (focus_chat.intake_command(c, root, item, epoch, bot_channel)
+                          or focus_chat.intake_focused_message(c, root, row, item, epoch, bot_channel)):
+        return
+    if not item['direct']:
         return
     if item['chattype']=='group' and group_replies.owner_mention(root,item) and item.get('quotes'):
         conclusion_notes.resolve_matching_open_followup_in_chat(c, item['chatid'], item['quotes'], now=epoch)
+    relay_meta=status_board.resolve_board_relay(c, root, item, bot_channel)
+    if relay_meta:
+        item=dict(item)
+        item['direct']=relay_meta['rewritten_direct']
+        item['quotes']=relay_meta['filtered_quotes']
+        c.execute('UPDATE sources SET item=? WHERE mid=?', (dumped(item), item['msgid']))
     text=item['direct']
     m_force_new=agent_relay.FORCE_NEW_TASK_RE.match(text)
     owner_private=(row['chattype']=='single' and row['chatid']==row['sender'] and resolve(root,row['sender'])['is_owner'])
@@ -380,9 +406,20 @@ def ingest_new(c,root,row,item,epoch):
             if refs else
             f'引用历史收据〔{quote_receipt_tag}〕上下文，已作为新任务办理。'
         )
+    elif relay_meta:
+        tid_label='、'.join(relay_meta['tids'][:2])
+        case_note=f'引用会话（{tid_label}）上下文，已按新任务办理。'
     elif m_force_new:
         q_tids=agent_relay.extract_quoted_thread_ids(item.get('quotes'))
         if q_tids:
+            m_cold=agent_relay.COLD_RELAY_BODY_RE.fullmatch(m_force_new.group(1).strip())
+            if m_cold:
+                item=dict(item)
+                item['direct']=agent_relay.build_cold_relay_prompt(
+                    [{'thread_id': t} for t in q_tids],
+                    extra=m_cold.group(1) or '',
+                )
+                c.execute('UPDATE sources SET item=? WHERE mid=?', (dumped(item), item['msgid']))
             tid_label='、'.join(q_tids[:2])
             case_note=f'引用会话（{tid_label}）上下文，已按新任务办理。'
     cid=make_case(c,item,mode,count,note=case_note,related=refs)
@@ -716,6 +753,8 @@ def reconcile(root,now=None):
     if not _sweep.acquire(blocking=False):return
     try:
         initialize(root)
+        import interactive_cards
+        interactive_cards.ingest_card_events(root)
         plan=load(root/'business-migration.json',{})
         local=[]
         with db(root,True) as c:
@@ -1000,14 +1039,17 @@ def sync_t3(root):
                 if not c.execute('SELECT 1 FROM expiry_native.t3_jobs WHERE msgid=? AND state=? AND updated=?',
                                  (cid,job['state'],job['updated'])).fetchone():continue
                 if state=='completed' and answer and group_replies.enrolled(c,cid):
+                    import private_files
                     chat=c.execute('SELECT chat FROM cases WHERE id=?',(cid,)).fetchone()[0]
-                    payload=answer
+                    work_dir=Path(job['workspace']) if job['workspace'] else None
+                    clean_ans=private_files.plain_source_citations(answer,work=work_dir).strip()
+                    payload=clean_ans
                     try:
-                        parsed=json.loads(answer)
+                        parsed=json.loads(clean_ans)
                         if not isinstance(parsed,dict) or 'group_reply' not in parsed:
-                            payload=json.dumps({'group_reply':answer},ensure_ascii=False)
+                            payload=json.dumps({'group_reply':clean_ans},ensure_ascii=False)
                     except ValueError:
-                        payload=json.dumps({'group_reply':answer},ensure_ascii=False)
+                        payload=json.dumps({'group_reply':clean_ans},ensure_ascii=False)
                     try:
                         group_replies.queue_answer(c,root,cid,chat,payload,native=True)
                     except ValueError as error:

@@ -404,12 +404,23 @@ def approved_body(c, root, row):
         try:
             if row['mode']=='t3' and lane['target']=='local' and role=='owner':
                 import chat_feedback
+                import private_files
+                work_dir = None
                 try:
-                    body=public_text(lane['result'],manifest,native=True,allow_web_links=True,max_bytes=None)
-                except ValueError:
-                    body=public_body(lane['result'],manifest,allow_web_links=True,max_bytes=None)
-                if row['body'] in (body, chat_feedback.append_group_footer(c,root,row['id'],body)):
-                    return True
+                    work_dir = private_files.workspace(root, row['id'])
+                except private_files.FileIssue:
+                    pass
+                cleaned_lane = private_files.plain_source_citations(lane['result'], work=work_dir)
+                for candidate in (lane['result'], cleaned_lane):
+                    try:
+                        body=public_text(candidate,manifest,native=True,allow_web_links=True,max_bytes=None)
+                    except ValueError:
+                        try:
+                            body=public_body(candidate,manifest,allow_web_links=True,max_bytes=None)
+                        except ValueError:
+                            continue
+                    if row['body'] in (body, chat_feedback.append_group_footer(c,root,row['id'],body)):
+                        return True
             body=public_text(lane['result'],manifest,native=lane['target']=='local')
             if body==row['body']:return True
             if (needs_review(manifest) and decision_of(json.loads(lane['result']))=='needs_owner_approval'

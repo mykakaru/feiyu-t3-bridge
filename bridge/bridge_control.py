@@ -11,11 +11,38 @@ import sys
 import time
 from datetime import datetime, timezone
 
+import shutil
 ROOT = Path(__file__).resolve().parent
-import shutil as _shutil
-LEGACY = Path(os.environ.get('FEIYU_LEGACY_RECEIVER_DIR', str(Path.home() / 'AppData/Local/wecom-aibot-receiver')))
-_node_env = os.environ.get('FEIYU_NODE_EXE') or _shutil.which('node') or 'node'
-NODE = Path(_node_env)
+
+
+def _resolve_legacy_dir():
+    env_dir = os.environ.get('FEIYU_LEGACY_RECEIVER_DIR')
+    if env_dir:
+        return Path(env_dir)
+    direct = Path.home() / 'AppData/Local/wecom-aibot-receiver'
+    if (direct / 'receiver-credentials.dpapi').is_file():
+        return direct
+    pkgs = Path.home() / 'AppData/Local/Packages'
+    if pkgs.is_dir():
+        for cand in sorted(pkgs.glob('OpenAI.Codex_*')):
+            alt = cand / 'LocalCache/Local/wecom-aibot-receiver'
+            if (alt / 'receiver-credentials.dpapi').is_file():
+                return alt
+    return direct
+
+
+def _resolve_node_exe():
+    env_node = os.environ.get('FEIYU_NODE_EXE')
+    if env_node:
+        return Path(env_node)
+    codex_node = Path.home() / '.cache/codex-runtimes/codex-primary-runtime/dependencies/node/bin/node.exe'
+    if codex_node.is_file():
+        return codex_node
+    return Path(shutil.which('node') or 'node')
+
+
+LEGACY = _resolve_legacy_dir()
+NODE = _resolve_node_exe()
 SCRIPT = Path(__file__).with_name('wecom_receiver.cjs')
 
 class Blob(ctypes.Structure):
@@ -106,6 +133,16 @@ def send_owner_markdown(root, text, *, chatid='', call=None):
     return call_fn(['message', 'aibot', 'send', '--json', json.dumps(payload, ensure_ascii=False)])
 
 
+def send_owner_template_card(root, template_card, *, chatid='', timeout=15.0):
+    import private_bot_control as pb
+    from identity import resolve, CLI_OWNER
+    target = pb.owner_ws_userid(root)
+    if target == CLI_OWNER or chatid not in ('', CLI_OWNER, target) or not resolve(root, target)['is_owner']:
+        return {'success': False, 'errcode': -12, 'errmsg': 'owner_binding_missing'}
+    return pb._send_ipc(root, dict(kind='template_card', chatid=target, template_card=template_card),
+                        timeout, channel='feiyu')
+
+
 def ask_owner(root, thread_id, text, *, title='', chatid='', dry_run=False, call=None,
               attach=(), checkpoint=False, options=()):
     import agent_relay
@@ -158,7 +195,7 @@ def _ask_owner(root, thread_id, text, *, title='', chatid='', dry_run=False, opt
     res = send_owner_markdown(root, prep['full_text'], chatid=target, call=call)
     registered = False
     if res.get('success'):
-        agent_relay.register_ask(
+        ask = agent_relay.register_ask(
             root,
             thread_id=prep['thread_id'],
             body=prep['full_text'],
@@ -171,6 +208,9 @@ def _ask_owner(root, thread_id, text, *, title='', chatid='', dry_run=False, opt
             bot_channel='feiyu', options=options,
         )
         registered = True
+        if options and res.get('success'):
+            import interactive_cards
+            interactive_cards.offer_ask(root, 'feiyu', target, ask, options)
     return {
         **res,
         'chatid': target,
@@ -183,18 +223,61 @@ def _ask_owner(root, thread_id, text, *, title='', chatid='', dry_run=False, opt
     }
 
 
+def publish_group(
+    root,
+    *,
+    case_id='',
+    draft_id='',
+    thread_id='',
+    followup_id='',
+    chat_id='',
+    text='',
+    from_result=False,
+    force_resend=False,
+    notify_owner=True,
+    dry_run=False,
+    call=None,
+    private_send=None,
+):
+    """Publish directly to a Feiyu case's bound origin group from desktop T3 and sync bridge state."""
+    import group_relay
+
+    return group_relay.publish_case_to_origin_group(
+        root,
+        case_id=case_id,
+        thread_id=thread_id,
+        draft_id=draft_id,
+        followup_id=followup_id,
+        chat_id=chat_id,
+        text=text,
+        from_result=from_result,
+        force_resend=force_resend,
+        notify_owner=notify_owner,
+        dry_run=dry_run,
+        call=call,
+        private_send=private_send,
+    )
+
+
 def main():
     if sys.stdout is not None:sys.stdout.reconfigure(encoding='utf-8')
     p=argparse.ArgumentParser()
-    p.add_argument('action',choices=['start','status','read','stop','worker','send','ask','case-note','send-desktop-video'])
+    p.add_argument('action',choices=['start','status','read','stop','worker','send','ask','publish-group','case-note','send-desktop-video'])
     import desktop_video_delivery
     desktop_video_delivery.options(p)
     p.add_argument('--limit',type=int,default=10)
     p.add_argument('--root',default=str(ROOT))
     p.add_argument('--chatid',default='')
+    p.add_argument('--chat-id',default='')
+    p.add_argument('--case-id',default='')
+    p.add_argument('--draft-id',default='')
+    p.add_argument('--followup-id',default='')
     p.add_argument('--text',default='')
     p.add_argument('--text-file',default='')
     p.add_argument('--stdin',action='store_true')
+    p.add_argument('--from-result',action='store_true')
+    p.add_argument('--force-resend',action='store_true')
+    p.add_argument('--no-notify-owner',action='store_true')
     p.add_argument('--thread-id',default='')
     p.add_argument('--no-thread-id',action='store_true')
     p.add_argument('--attach', action='append', default=[], metavar='PATH')
@@ -202,7 +285,6 @@ def main():
     p.add_argument('--option', action='append', default=[], metavar='LABEL')
     p.add_argument('--title',default='')
     p.add_argument('--dry-run',action='store_true')
-    p.add_argument('--case-id', default='')
     p.add_argument('--kind', choices=('plan', 'blocker'))
     args=p.parse_args()
     if args.action == 'send-desktop-video':
@@ -235,6 +317,27 @@ def main():
             chat_feedback.changed.set()
         print(json.dumps({'case_id': cid, 'queued': queued}))
         return 0
+    if args.action == 'publish-group':
+        import agent_relay
+        root = Path(args.root)
+        text = agent_relay.read_cli_text(args) if (args.text or args.text_file or args.stdin) else ''
+        allow_env_tid = (not args.no_thread_id) and (not args.case_id) and (not args.draft_id)
+        tid = agent_relay.resolve_thread_id(args.thread_id, allow_env=allow_env_tid)
+        res = publish_group(
+            root,
+            case_id=args.case_id,
+            draft_id=args.draft_id,
+            thread_id=tid,
+            followup_id=args.followup_id,
+            chat_id=args.chat_id or args.chatid,
+            text=text,
+            from_result=args.from_result or not text,
+            force_resend=args.force_resend,
+            notify_owner=not args.no_notify_owner,
+            dry_run=args.dry_run,
+        )
+        print(json.dumps(res, ensure_ascii=False))
+        return 0 if res.get('success') else 1
     if args.action in ('ask', 'send'):
         import agent_relay
         root = Path(args.root)

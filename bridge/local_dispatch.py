@@ -756,7 +756,7 @@ def report(root, row, phase, text):
             raise ValueError('original_session_not_verified')
         files_ok = True
         if refs:
-            text = private_files.plain_source_citations(text)
+            text = private_files.plain_source_citations(text, work=Path(job['workspace']))
             refs = private_files.references(text)
             from chat_feedback import destination as checked_owner
             if checked_owner(cli_call) != destination:

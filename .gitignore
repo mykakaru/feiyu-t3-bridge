@@ -66,3 +66,10 @@ __pycache__/
 venv/
 .DS_Store
 Thumbs.db
+
+sent-cards/
+card-events/
+feiyu-private-outbox/
+feiyu-private-results/
+post-update-notice.json
+case-streams/

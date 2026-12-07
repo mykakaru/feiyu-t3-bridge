@@ -39,18 +39,19 @@ FORBIDDEN_FILENAMES = {
     "task-navigation-settings.json",
     "bridge-models.json",
     ".env",
-    ".sync-redact.local.json",
+    ".sync-redact.local.json", "post-update-notice.json",
 }
 
 TEXT_EXTENSIONS = {
     ".py", ".cjs", ".js", ".mjs", ".ts", ".cs", ".ps1",
-    ".md", ".json", ".toml", ".yaml", ".yml", ".txt", ".sh",
+    ".md", ".jsonl", ".json", ".toml", ".yaml", ".yml", ".txt", ".sh",
 }
 
 # Purely structural patterns (no real PII literals stored in public repo)
 FORBIDDEN_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("hardcoded_windows_user_path", re.compile(r"[A-Za-z]:[/\\]Users[/\\](?!YOUR_USER\b|fixture\b|<YOU>)[A-Za-z0-9._-]{3,}", re.I)),
     ("real_wecom_short_tid", re.compile(r"\bT\d{6,}[A-Z]\b")),
+    ("real_wecom_owner_id", re.compile(r"\bwok[A-Za-z0-9_-]{20,}\b")),
     ("real_wecom_chatid", re.compile(r"\bwrk(?!_fixture|_example|_other|Group|Test|FAKE|-)[A-Za-z0-9_-]{18,}\b")),
     ("github_token", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b")),
     ("private_key_header", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----")),
@@ -63,8 +64,8 @@ FORBIDDEN_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 def audit(root: Path = REPO_ROOT) -> list[str]:
     violations: list[str] = []
     for dirpath, dirnames, filenames in os.walk(root):
-        if "desktop-delivery-queue" in dirnames:
-            violations.append(f"[FORBIDDEN_DIR] {Path(dirpath).relative_to(root)}/desktop-delivery-queue")
+        for directory in sorted(set(dirnames) & {'desktop-delivery-queue','sent-cards','card-events','feiyu-private-outbox','feiyu-private-results','case-streams'}):
+            violations.append(f"[FORBIDDEN_DIR] {Path(dirpath).relative_to(root)}/{directory}")
         dirnames[:] = [d for d in dirnames if d not in (".git", "node_modules", "__pycache__", ".venv", ".pytest_cache")]
         for fn in filenames:
             fp = Path(dirpath) / fn

@@ -72,7 +72,7 @@ FEIYU_CARD_QUOTE_RE = re.compile(
 # Reserved bridge commands that must never be swallowed by agent relay.
 RESERVED_BRIDGE_CMD_RE = re.compile(
     r'^(?:[@＠]大肥鱼[\s\u2005\u200b]*)?'
-    r'【(?:看状态|看额度|开始收集|收集|合并|合并处理|合批|开始合并|批量开始|合并开始|收尾|结束|取消收集|要求|'
+    r'【(?:看状态|看额度|看版本|开始收集|收集|合并|合并处理|合批|开始合并|批量开始|合并开始|收尾|结束|取消收集|要求|'
     r'追加(?:任务)?|取消(?:任务)?|确认追加|确认取消|模型|回报|'
     r'发布说明|补充说明|更新说明|删除说明|说明|进度|'
     r'直回|直发群|发群|改发|修改并发送|不发|忽略|跳过|无需处理|不用管|作废|'
@@ -84,6 +84,18 @@ FORCE_NEW_TASK_RE = re.compile(
     r'^(?:[@＠]大肥鱼[\s\u2005\u200b]*)?'
     r'(?:【(?:新任务|新指令|新开)】|(?:新开|新任务|新指令)\s*[：:])[\s：:]*([\s\S]*)$',
     re.I,
+)
+CHECKPOINT_CMD_RE = re.compile(r'^(?:出检查点|整理检查点)[。！!\s]*$')
+COLD_RELAY_BODY_RE = re.compile(
+    r'^(?:(?:参考|基于|继承|沿用)\s*)?(?:从\s*检查点\s*接力|检查点\s*接力|从\s*检查点\s*继续|检查点\s*继续|出\s*检查点|接力)'
+    r'(?:[\s：:,，。！!]+([\s\S]*))?$',
+    re.I,
+)
+CHECKPOINT_INSTRUCTION = (
+    '出检查点：请立即按 `context-engineering-and-compaction` 的 `references/checkpoint-template.md` '
+    '在当前工作区落盘 `checkpoint.md`（不重读已看文件、不展开闲聊，未核实项填 `unknown`），'
+    '完整保留授权边界、P4/UE 锁与脏包状态、已否决废案、外部证据/原片路径；'
+    '并在回复末尾给出一份可直接复制喂给新线程的精简开局提示词。'
 )
 
 EXPLICIT_AGENT_CMD_RE = re.compile(
@@ -605,10 +617,22 @@ def has_explicit_agent_target(text):
     return False
 
 
-def _normalize_for_match(text):
+def _strip_wecom_markdown(text):
+    """Normalize WeCom Markdown-to-quoted-plaintext rendering without corrupting technical tokens."""
     s = str(text or '')
-    s = re.sub(r'[*_`~>#]+', '', s)
-    s = re.sub(r'(?m)^\s*[-·•]\s+', '', s)
+    s = re.sub(r'(?m)^[ \t]*`{3,}[^\r\n]*$', '', s)
+    s = re.sub(r'(?m)^[ \t]*#{1,6}[ \t]+', '', s)
+    s = re.sub(r'(?m)^[ \t]*>[ \t]*', '', s)
+    s = re.sub(r'(?m)^[ \t]*[-*+·•][ \t]+', '', s)
+    s = re.sub(r'</?font\b[^>]*>', '', s, flags=re.I)
+    s = re.sub(r'\[([^\]\r\n]+)\]\((?:https?://[^)\s]+|mailto:[^)\s]+|<[^>\r\n]+>)\)', r'\1', s)
+    s = s.replace('~~', '')
+    s = re.sub(r'[*_`]', '', s)
+    return s
+
+
+def _normalize_for_match(text):
+    s = _strip_wecom_markdown(text)
     s = re.sub(r'\s+', ' ', s).strip()
     return s
 
@@ -659,7 +683,7 @@ def _is_checkpoint(text):
 
 
 def _checkpoint_text(text):
-    # WeCom renders Markdown list markers and emphasis in quoted plain text.
+    # WeCom renders Markdown headings, quotes, links, list markers, and emphasis in quoted plain text.
     # Preserve technical punctuation (e.g. C#, ~6,600) and literal thread IDs.
     identity = ''
     footer = AGENT_FOOTER_LINE_RE.search(text)
@@ -667,9 +691,46 @@ def _checkpoint_text(text):
         thread = AGENT_FOOTER_THREAD_RE.search(text, footer.start())
         if thread:
             text, identity = text[:thread.start(1)], text[thread.start(1):]
-    text = re.sub(r'(?m)^[ \t]*[-·•][ \t]+', '', text)
-    text = re.sub(r'[*_`]', '', text)
+    text = _strip_wecom_markdown(text)
     return ' '.join((text + identity).split())
+
+
+def _checkpoint_first_line(text):
+    body = _strip_footer(text)
+    for line in body.splitlines()[1:]:
+        norm = _normalize_for_match(line)
+        if norm:
+            return norm
+    return ''
+
+
+def _match_checkpoint_by_footer(quote, cards):
+    """Strict identity fallback when WeCom alters unexpected body formatting but preserves the footer."""
+    footer = AGENT_FOOTER_LINE_RE.search(quote)
+    if not footer:
+        return set()
+    foot_text = footer.group(0)
+    m_code = AGENT_FOOTER_SESSION_RE.search(foot_text)
+    m_tid = AGENT_FOOTER_THREAD_RE.search(foot_text)
+    if not m_code and not m_tid:
+        return set()
+    q_code = m_code.group(1).upper() if m_code else ''
+    q_tid = m_tid.group(1).strip() if m_tid else ''
+    hits = set()
+    for key, row in cards.items():
+        if q_tid and row['thread_id'] != q_tid:
+            continue
+        if q_code and (row['session_code'] or '').upper() != q_code:
+            continue
+        hits.add(key)
+    if len(hits) <= 1:
+        return hits
+    q_first = _checkpoint_first_line(quote)
+    if q_first:
+        narrowed = {k for k in hits if _checkpoint_first_line(cards[k]['body']) == q_first}
+        if narrowed:
+            return narrowed
+    return hits
 
 
 def _match_checkpoint(c, quotes, chatid, channel, reply):
@@ -700,6 +761,8 @@ def _match_checkpoint(c, quotes, chatid, channel, reply):
                 continue
             hits = {key for key, body in rendered.items() if body.startswith(prefix)}
         if not hits:
+            hits = _match_checkpoint_by_footer(quote, cards)
+        if not hits:
             return {'error': 'unknown_checkpoint'}
         has_card_text = True
         candidates.intersection_update(hits)
@@ -722,7 +785,7 @@ def _match_quote_in_db(c, quote, chatid, channel):
     ).fetchone()
     if exact:
         return exact
-    q_norm = _normalize_for_match(q)
+    q_norm = _normalize_for_match(q).removesuffix('…').removesuffix('...').rstrip()
     if len(q_norm) < 20:
         return None
     rows = c.execute(
@@ -734,7 +797,7 @@ def _match_quote_in_db(c, quote, chatid, channel):
     seen_threads = set()
     for r in rows:
         b_norm = _normalize_for_match(r['body'])
-        if b_norm == q_norm or (len(prefix) >= 40 and b_norm.startswith(prefix)):
+        if b_norm == q_norm or (len(prefix) >= 20 and b_norm.startswith(prefix)):
             if r['thread_id'] not in seen_threads:
                 seen_threads.add(r['thread_id'])
                 matched.append(r)
@@ -1109,6 +1172,8 @@ def intake_reply(c, root, item, epoch):
     if c.execute('SELECT 1 FROM agent_relay_forwards WHERE mid=?', (item['msgid'],)).fetchone():
         return True
 
+    import interactive_cards
+    interactive_cards.supersede(c, 'agent_ask', matched['thread_id'])
     cid = make_case(
         c, item, 'agent_relay', category='agent_relay',
         note=f'正在转交原 Agent〔{matched["session_code"]}〕（{matched["thread_id"]}）',
@@ -1137,6 +1202,30 @@ def intake_reply(c, root, item, epoch):
     return True
 
 
+def build_cold_relay_prompt(targets, extra=''):
+    """Build a standardized cold-thread checkpoint distillation prompt referencing (threadId)."""
+    refs_str = '、'.join(f'（{t["thread_id"]}）' for t in targets if t.get('thread_id'))
+    labels = []
+    for t in targets:
+        part = f'[{t["slot"]}] ' if t.get('slot') else ''
+        if t.get('title'):
+            part += t['title']
+        elif t.get('thread_id'):
+            part += t['thread_id']
+        if part:
+            labels.append(part.strip())
+    label_desc = f'（原会话：{"；".join(labels)}）' if labels else ''
+    extra_s = (extra or '').strip()
+    extra_clause = f'；并基于该基线继续办理：{extra_s}' if extra_s else ''
+    return (
+        f'新开：参考{refs_str}从检查点接力{label_desc}：'
+        '请勿唤醒原线程；请先通过隔离的 research 子代理（或将 `t3_thread_read` 原始分页落盘到工作区 scratch 做观察遮罩），'
+        '仅提炼原线程的最终确认结论、硬约束、授权边界、P4/UE 锁与脏包状态、已否决废案、以及外部证据/原片路径，'
+        '跳过中间试错过程，按 `context-engineering-and-compaction` 的 `references/checkpoint-template.md` '
+        f'整理生成 `checkpoint.md` 作为精简接力基线{extra_clause}。'
+    )
+
+
 def format_forwarded_message(row, source_item=None, *, references=None):
     code = row['session_code'] or derive_session_code(row['thread_id'])
     received_at = (source_item or {}).get('received_at') or ''
@@ -1147,8 +1236,9 @@ def format_forwarded_message(row, source_item=None, *, references=None):
     if received_at:
         header_parts.append(f'时间：{received_at}')
     header_parts.append(f'渠道：{ch_label}')
-    reply_body = (row['reply_text'] or '').strip()
-    refs = resolve_agent_references(None, None, reply_body) if references is None else references
+    raw_reply = (row['reply_text'] or '').strip()
+    refs = resolve_agent_references(None, None, raw_reply) if references is None else references
+    reply_body = CHECKPOINT_INSTRUCTION if CHECKPOINT_CMD_RE.fullmatch(raw_reply) else raw_reply
     lines = [
         f'[来自主人企微私聊回复 · 经{ch_short}自动转交]',
         '（' + ' · '.join(header_parts) + '）',
@@ -1221,6 +1311,8 @@ def _format_forwarded_receipt(fwd):
     tid = fwd['thread_id']
     code = fwd['session_code'] or derive_session_code(tid)
     title = clean_title(fwd['title'] or '')
+    if fwd['match_kind'] == 'card':
+        return f'已转交原 Agent〔{code}〕（已选：{fwd["reply_text"].removeprefix("主人选择：")}）· 会话ID：{tid}'
     head = f'已转交原 Agent〔{code}〕（{title}）。' if title else f'已转交原 Agent〔{code}〕。'
     return f'{head}\n会话ID：{tid}' if tid else head
 
@@ -1347,7 +1439,7 @@ def process_pending(root, *, now=None):
                 summary['fallback'] += 1
             continue
 
-        # 3. Transition to 'sending' right before invoking T3 `thread send` (wait=False -> queues cleanly on busy thread)
+        # 3. Transition to 'sending' right before invoking T3 `send_message` (wait=False, default mode='auto' steers running turns)
         with db(root, True) as c:
             c.execute(
                 "UPDATE agent_relay_forwards SET state='sending', updated_at=? WHERE mid=? AND state='checking'",
@@ -1364,7 +1456,7 @@ def process_pending(root, *, now=None):
         if res.get('exit_code') == 0:
             done_ts = time.time()
             receipt = _format_forwarded_receipt(fwd)
-            detail = str(res.get('run_id') or 'sent')
+            detail = str(res.get('run_id') or res.get('status') or 'sent')
             with db(root, True) as c:
                 c.execute(
                     "UPDATE agent_relay_forwards SET state='forwarded', sent_at=?, updated_at=?, detail=? WHERE mid=?",

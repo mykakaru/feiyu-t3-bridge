@@ -3,9 +3,9 @@ from __future__ import annotations
 
 import sys as _sys
 from pathlib import Path as _Path
-_BRIDGE_DIR = str(_Path(__file__).resolve().parent.parent / 'bridge')
-if _BRIDGE_DIR not in _sys.path:
-    _sys.path.insert(0, _BRIDGE_DIR)
+_sys.path.insert(0, str(_Path(__file__).resolve().parent.parent / "bridge"))
+import os as _os
+_os.environ.setdefault("FEIYU_CLI_OWNER", "fixture_owner_cli")
 
 import hashlib
 import json
@@ -181,16 +181,47 @@ class AgentRelayTests(unittest.TestCase):
                     self.assertIn(card['options'][0], result['reply_text'])
 
     def test_rendered_checkpoint_retransmission_and_channel_scope(self):
-        body = '断点确认\n- 查看 SM_Ladder_01\n[A] 是\n[B] 否'
+        body = '断点确认\n### 1. 核对结果\n> 引用说明 [详情](https://example.com/a)\n- 查看 <font color="info">SM_Ladder_01</font>\n[A] 是\n[B] 否'
         args = dict(thread_id='th-repeat', body=body, chatid=OWNER_WS, options=['是', '否'])
         agent_relay.register_ask(self.root, **args)
         latest = agent_relay.register_ask(self.root, **args)
-        prefix = '断点确认\r\n· 查看 SMLadder01…'
+        rendered_quote = '断点确认\r\n1. 核对结果\r\n引用说明 详情\r\n· 查看 SMLadder01\r\n[A] 是\r\n[B] 否'
+        prefix = '断点确认\r\n1. 核对结果\r\n引用说明 详情\r\n· 查看 SMLadder01…'
         with work.db(self.root) as c:
-            for channel, expected in [('private_bot', latest['id']), ('feiyu', 'unknown_checkpoint')]:
-                raw = self.drop_msg('resend', 'B', quotes=[prefix], bot_channel=channel)
-                result = agent_relay.match_reply(c, self.root, work.summarize(self.root, raw))
-                self.assertEqual(result.get('error', result.get('ask_id')), expected)
+            for quote in (rendered_quote, prefix):
+                for channel, expected in [('private_bot', latest['id']), ('feiyu', 'unknown_checkpoint')]:
+                    raw = self.drop_msg('resend', 'B', quotes=[quote], bot_channel=channel)
+                    result = agent_relay.match_reply(c, self.root, work.summarize(self.root, raw))
+                    self.assertEqual(result.get('error', result.get('ask_id')), expected)
+
+    def test_checkpoint_footer_fallback_and_truncated_non_checkpoint_quote(self):
+        body = (
+            '断点确认\n| 列1 | 列2 |\n| --- | --- |\n| 值A | 值B |\n'
+            '[A] 提交\n[B] 保留\n\n'
+            '—— 来自 Agent〔A-99CC〕· 表格测试 | threadId: th-table-99'
+        )
+        reg = agent_relay.register_ask(
+            self.root, thread_id='th-table-99', session_code='A-99CC', title='表格测试',
+            body=body, chatid=OWNER_WS, options=['提交', '保留'],
+        )
+        # Simulate unexpected WeCom table flattening while footer remains intact
+        flat_quote = '断点确认\n列1 列2 值A 值B\n[A] 提交\n[B] 保留\n—— 来自 Agent〔A-99CC〕· 表格测试 | threadId: th-table-99'
+        tampered_quote = flat_quote.replace('A-99CC', 'A-0000')
+        # Non-checkpoint long ask truncated with ellipsis before footer
+        long_body = '### 进度汇报\n- 已完成 **AS_Test_01** 验证，结果见 [链接](https://example.com) 并等待后续指示。'
+        long_reg = agent_relay.register_ask(
+            self.root, thread_id='th-long-88', session_code='A-88BB',
+            body=long_body, chatid=OWNER_WS,
+        )
+        trunc_quote = '进度汇报\n· 已完成 ASTest01 验证，结果见 链接…'
+        with work.db(self.root) as c:
+            r_ok = agent_relay.match_reply(c, self.root, work.summarize(self.root, self.drop_msg('tbl', '1', quotes=[flat_quote])))
+            self.assertEqual(r_ok.get('ask_id'), reg['id'])
+            self.assertIn('提交', r_ok['reply_text'])
+            r_bad = agent_relay.match_reply(c, self.root, work.summarize(self.root, self.drop_msg('tbl2', '1', quotes=[tampered_quote])))
+            self.assertEqual(r_bad.get('error'), 'unknown_checkpoint')
+            r_trunc = agent_relay.match_reply(c, self.root, work.summarize(self.root, self.drop_msg('tr', '收到', quotes=[trunc_quote])))
+            self.assertEqual(r_trunc.get('ask_id'), long_reg['id'])
 
     def test_clarification_quote_round_and_conflicts(self):
         item = {'bot_channel': 'private_bot', 'chatid': OWNER_WS, 'sender': OWNER_WS, 'chattype': 'single'}
@@ -258,7 +289,7 @@ class AgentRelayTests(unittest.TestCase):
             self.assertIn('[B] 保持',markdown.call_args.args[1])
             files.assert_called_once()
         for script, action in [('private_bot_control.py','send-file'),('bridge_control.py','ask'),('private_bot_control.py','ask')]:
-            args = [sys.executable,str(Path(_BRIDGE_DIR) / script),action,'--root',str(self.root),
+            args = [sys.executable,str(Path(private_bot_control.__file__).with_name(script)),action,'--root',str(self.root),
                     '--attach',str(small),'--dry-run']
             if action=='ask':
                 args += ['--thread-id','th-test','--text','选一个','--checkpoint','--option','候选甲','--option','候选乙']
@@ -277,7 +308,7 @@ class AgentRelayTests(unittest.TestCase):
         proc = subprocess.run(
             [
                 sys.executable,
-                str(Path(_BRIDGE_DIR) / 'private_bot_control.py'),
+                str(Path(private_bot_control.__file__).with_name('private_bot_control.py')),
                 'ask',
                 '--root', str(self.root),
                 '--thread-id', tid,
@@ -575,7 +606,7 @@ class AgentRelayTests(unittest.TestCase):
         pb_proc = subprocess.run(
             [
                 sys.executable,
-                str(Path(_BRIDGE_DIR) / 'private_bot_control.py'),
+                str(Path(private_bot_control.__file__).with_name('private_bot_control.py')),
                 'send',
                 '--root', str(self.root),
                 '--text', '本地线程通过克劳德汇报进度',
@@ -596,7 +627,7 @@ class AgentRelayTests(unittest.TestCase):
         fy_proc = subprocess.run(
             [
                 sys.executable,
-                str(Path(_BRIDGE_DIR) / 'bridge_control.py'),
+                str(Path(private_bot_control.__file__).with_name('bridge_control.py')),
                 'send',
                 '--root', str(self.root),
                 '--text', '本地线程通过大肥鱼汇报进度',
@@ -635,7 +666,7 @@ class AgentRelayTests(unittest.TestCase):
         opt_out_proc = subprocess.run(
             [
                 sys.executable,
-                str(Path(_BRIDGE_DIR) / 'private_bot_control.py'),
+                str(Path(private_bot_control.__file__).with_name('private_bot_control.py')),
                 'ask',
                 '--root', str(self.root),
                 '--text', '无ID测试',
@@ -739,6 +770,36 @@ class AgentRelayTests(unittest.TestCase):
             self.assertEqual(agent_relay.extract_bracketed_agent_refs('请看链接(https://example.com/threads/9ac1dccd-e93f-41a4-8ceb-8927428b57d2)总结（第1版）'), [])
             hit_url = agent_relay.match_reply(c, self.root, work.summarize(self.root, json.loads((self.root / 'queue' / (hashlib.sha256(b'm_url_parens').hexdigest() + '.json')).read_text(encoding='utf-8'))))
             self.assertIsNone(hit_url)
+
+    def test_quoted_session_checkpoint_and_cold_relay_shortcuts(self):
+        tid = 'mcp:99999999-9999-9999-9999-999999999999'
+        quoted_card = f'上次研究先到这里。\n\n会话ID：{tid}'
+
+        # 1. Quoting a message carrying 会话ID and replying "出检查点" injects CHECKPOINT_INSTRUCTION
+        self.drop_msg('m_ckpt_quote', '出检查点', quotes=[quoted_card])
+        forwarded = []
+        with patch.object(t3_client, 'show_thread', return_value={'thread': {'threadId': tid, 'archived': False, 'status': 'idle'}}), \
+             patch.object(t3_client, 'send_message', side_effect=lambda r, t, m, **kw: (forwarded.append((t, m)), {'exit_code': 0, 'thread_id': t, 'run_id': 'r1'})[1]):
+            work.reconcile(self.root)
+            agent_relay.process_pending(self.root)
+        self.assertEqual(len(forwarded), 1)
+        self.assertEqual(forwarded[0][0], tid)
+        self.assertIn(agent_relay.CHECKPOINT_INSTRUCTION, forwarded[0][1])
+
+        # 2. Quoting a message carrying 会话ID and replying "新开：从检查点接力" opens new task with cold distillation prompt
+        with patch.object(t3_client, 'show_thread') as mock_show, \
+             patch.object(t3_client, 'send_message') as mock_send:
+            self.drop_msg('m_cold_quote', '新开：从检查点接力', quotes=[quoted_card])
+            work.reconcile(self.root)
+            mock_show.assert_not_called()
+            mock_send.assert_not_called()
+        cid = work.key('m_cold_quote')
+        with work.db(self.root) as c:
+            row = c.execute('SELECT mode, category FROM cases WHERE id=?', (cid,)).fetchone()
+            self.assertEqual((row['mode'], row['category']), ('t3', 'work'))
+            members = work.members(c, cid)
+            self.assertIn(f'（{tid}）', members[0]['direct'])
+            self.assertIn('checkpoint-template.md', members[0]['direct'])
 
 
 if __name__ == '__main__':

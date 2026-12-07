@@ -543,6 +543,29 @@ def _try_archive_triage(root, msgid, triage_thread_id):
     return False
 
 
+def _effective_post_append_cids(root, msgid, job, post_append_cids):
+    if post_append_cids:
+        return list(post_append_cids)
+    qid = job['clarification_qid'] if job and 'clarification_qid' in job.keys() else None
+    if not qid:
+        return None
+    from business_queue import db as bdb
+    with bdb(root) as c:
+        already_delivered = c.execute(
+            "SELECT 1 FROM chat_receipts WHERE case_id=? AND phase IN ('final', 'reply') AND state='accepted' LIMIT 1",
+            (msgid,),
+        ).fetchone()
+        if not already_delivered:
+            return None
+        latest_ctrl = c.execute(
+            "SELECT cid FROM owner_task_controls WHERE target=? AND action='append' "
+            "AND result IN ('added_before_start','awaiting_checkpoint','reopened_followup') "
+            "ORDER BY created DESC, mid DESC LIMIT 1",
+            (msgid,),
+        ).fetchone()
+    return [latest_ctrl['cid'] if latest_ctrl else qid]
+
+
 def _queue_post_append_receipt(root, msgid, context, change_ids, final_text):
     if not change_ids or not final_text:
         return
@@ -560,7 +583,7 @@ def _queue_post_append_receipt(root, msgid, context, change_ids, final_text):
         try:
             body = group_replies.public_text(raw, manifest, native=True, allow_web_links=True, max_bytes=None)
         except ValueError:
-            clean = private_files.plain_source_citations(raw).strip()
+            clean = private_files.plain_source_citations(raw, work=_tasks_root(root) / ('business-' + hashlib.sha256(msgid.encode()).hexdigest()[:24])).strip()
             try:
                 body = group_replies.public_body(clean, manifest, allow_web_links=True, max_bytes=None)
             except ValueError as err:
@@ -989,8 +1012,9 @@ def _handle_outcome(root, msgid, lease, job, context, work, res, *, allow_escala
             log(root, msgid, 't3_escalate_disallowed', f'thread={thread_id}')
             return False
         esc_info = dict(parsed['escalate'], workload_tier=parsed['workload_tier'])
-        if post_append_cids:
-            esc_info['post_append_cids'] = post_append_cids
+        effective_post_cids = _effective_post_append_cids(root, msgid, job, post_append_cids)
+        if effective_post_cids:
+            esc_info['post_append_cids'] = effective_post_cids
         heavy = esc_info['workload_tier'] != 'light' or job['execution_slot'] in HEAVY_SLOTS
         esc_cfg = settings.read(root)['escalation_model']
         esc_provider, esc_model, esc_effort = esc_cfg['provider'], esc_cfg['model'], esc_cfg.get('effort')
@@ -1146,8 +1170,9 @@ def _handle_outcome(root, msgid, lease, job, context, work, res, *, allow_escala
         last_event='completed',
         detail='t3_durable_result_verified',
     )
-    if post_append_cids:
-        _queue_post_append_receipt(root, msgid, context, post_append_cids, final_text)
+    effective_post_cids = _effective_post_append_cids(root, msgid, job, post_append_cids)
+    if effective_post_cids:
+        _queue_post_append_receipt(root, msgid, context, effective_post_cids, final_text)
     log(root, msgid, 't3_completed', f'thread={thread_id} route={job["route_kind"]}')
     return True
 
@@ -1747,6 +1772,55 @@ def tick(root):
     return True
 
 
+def _steer_inflight_appends(root):
+    """Immediately steer any unsteered in-flight 【追加】 into live running T3 threads."""
+    if not enabled(root) or not t3_client.server_status(root)['ok']:
+        return 0
+    import task_controls
+    from business_queue import db as bdb
+    with db(root) as conn:
+        active_jobs = conn.execute(
+            "SELECT msgid, t3_thread_id, workspace, context_json, route_kind "
+            "FROM t3_jobs WHERE state IN ('launching','starting','running') "
+            "AND t3_thread_id IS NOT NULL AND t3_thread_id != ''"
+        ).fetchall()
+    steered_count = 0
+    for job in active_jobs:
+        msgid = job['msgid']
+        tid = job['t3_thread_id']
+        if not job['workspace']:
+            continue
+        work = Path(job['workspace'])
+        if not work.is_dir():
+            continue
+        with bdb(root) as c:
+            unsteered = task_controls.unsteered_appends(c, root, msgid)
+        if not unsteered:
+            continue
+        try:
+            context = json.loads(job['context_json'])
+        except (TypeError, ValueError):
+            continue
+        explicit = context.get('explicit_model')
+        explicit_passthrough = explicit if (explicit and not explicit.get('matches_defaults')) else None
+        prompt = ambiguity_gate.build_append_followup_prompt(
+            work, context, unsteered, explicit_passthrough=explicit_passthrough, inflight_steer=True,
+        )
+        change_ids = [ch['change_id'] for ch in unsteered]
+        try:
+            res = t3_client.send_message(root, tid, prompt, wait=False, timeout=20)
+        except Exception as exc:
+            log(root, msgid, 't3_inflight_steer_error', f'{tid} {type(exc).__name__}:{str(exc)[:160]}')
+            continue
+        if res.get('exit_code') == 0:
+            now_ts = time.time()
+            with bdb(root, True) as c:
+                task_controls.mark_steered(c, msgid, change_ids, now_ts)
+            log(root, msgid, 't3_inflight_append_steered', ','.join(change_ids))
+            steered_count += 1
+    return steered_count
+
+
 def serve(stop, root, on_change=None):
     root = Path(root)
     from win_runtime import SingleInstance
@@ -1837,6 +1911,7 @@ def serve(stop, root, on_change=None):
                     for _ in range(sum(slot_limits(t3_client.load_config(root)))):
                         if stop.is_set() or not tick(root):
                             break
+                    _steer_inflight_appends(root)
                     safe_heartbeat()
                 except Exception as exc:
                     log(root, '', 't3_dispatcher_error', type(exc).__name__)
