@@ -343,6 +343,10 @@ def ingest_new(c,root,row,item,epoch):
         # 2.5 Zero-LLM owner private group-relay & draft confirmation commands (【直回】/【直发群】/发/【改发】/不发)
         if group_relay.handle_owner_private_command(c, root, item, epoch, bot_channel=bot_channel):
             return
+        # 2.6 One-shot free-form custom reply armed by selecting '✍️ 自定义回复' on an A-XXXX / Q-XXXX card
+        import interactive_cards
+        if interactive_cards.intake_custom_reply(c, root, item, epoch, bot_channel):
+            return
     elif item['chattype']!='group':
         return
     else:

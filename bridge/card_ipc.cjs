@@ -48,8 +48,14 @@ function lockTemplateCard(cachedCard, {eventKey, selectedIds = [], selectedMap =
   if (card.submit_button?.key !== eventKey) return null;
   if (card.card_type === 'vote_interaction') {
     card.checkbox.disable = true;
-    for (const opt of card.checkbox.option_list) opt.is_checked = selectedIds.includes(opt.id);
-    card.submit_button.text = '已提交';
+    let choseCustom = false;
+    for (const opt of card.checkbox.option_list) {
+      opt.is_checked = selectedIds.includes(opt.id);
+      if (opt.is_checked && (opt.id === '__custom__' || String(opt.text || '').startsWith('✍️'))) {
+        choseCustom = true;
+      }
+    }
+    card.submit_button.text = choseCustom ? '已选：自定义回复' : '已提交';
   } else if (card.card_type === 'multiple_interaction') {
     for (const sel of card.select_list) {
       sel.disable = true;

@@ -7,14 +7,17 @@ const ipc = require('../bridge/card_ipc.cjs');
 (async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'card-ipc-'));
   try {
-    const vote = {task_id:'vote_1',card_type:'vote_interaction',checkbox:{option_list:[{id:'A'},{id:'B'}]},
+    const vote = {task_id:'vote_1',card_type:'vote_interaction',checkbox:{option_list:[{id:'A'},{id:'B'},{id:'__custom__',text:'✍️ 自定义回复'}]},
       submit_button:{key:'submit',text:'选择'}};
     ipc.createCache(root).put(vote);
     const copy = ipc.createCache(root).get('vote_1');
     const locked = ipc.lockTemplateCard(copy,{eventKey:'submit',selectedIds:['B']});
     assert.equal(locked.checkbox.disable,true);
-    assert.deepEqual(locked.checkbox.option_list.map(o=>o.is_checked),[false,true]);
+    assert.deepEqual(locked.checkbox.option_list.map(o=>o.is_checked),[false,true,false]);
     assert.equal(locked.submit_button.text,'已提交');
+    const lockedCustom = ipc.lockTemplateCard(copy,{eventKey:'submit',selectedIds:['__custom__']});
+    assert.deepEqual(lockedCustom.checkbox.option_list.map(o=>o.is_checked),[false,false,true]);
+    assert.equal(lockedCustom.submit_button.text,'已选：自定义回复');
     assert.deepEqual(copy,vote);
     assert.throws(()=>ipc.createCache(root).put({...vote,task_id:'../secret'}));
     const multi = {task_id:'multi',card_type:'multiple_interaction',select_list:[{question_key:'q'}],

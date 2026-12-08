@@ -412,8 +412,11 @@ def intake_answer(c, root, item, epoch):
 
 
 def accept_answer(c, row, mid, answer, epoch):
+    import interactive_cards
     cid = row['case_id']
     qid = row['qid']
+    ch = row['bot_channel'] if 'bot_channel' in row.keys() else None
+    interactive_cards.clear_pending_custom_reply(c, ch, row['chat'], target_ref=qid)
     c.execute('UPDATE sources SET case_id=? WHERE mid=? AND case_id IS NULL', (cid, mid))
     c.execute(
         "UPDATE clarifications SET state='answered', answered_mid=?, answer_text=?, answered_at=? WHERE qid=? AND state='open'",

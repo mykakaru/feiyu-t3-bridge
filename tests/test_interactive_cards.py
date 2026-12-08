@@ -51,8 +51,9 @@ class CardTests(unittest.TestCase):
     def test_ask_race_and_text_supersedes(self):
         ask = agent_relay.register_ask(self.root,thread_id='agent-thread-123',body='问题',session_code='A-CAFE',chatid=self.owner,options=['是','否'])
         cards.offer_ask(self.root,'private_bot',self.owner,ask,['是','否'])
+        self.assertEqual(self.sent[-1]['card_type'], 'vote_interaction')
         with ThreadPoolExecutor(2) as pool:
-            self.assertEqual(sorted(pool.map(lambda _:self.click('B'),range(2))),[False,True])
+            self.assertEqual(sorted(pool.map(lambda _:self.click('submit',choice='B'),range(2))),[False,True])
         with business.db(self.root) as c:
             fwd = c.execute('SELECT * FROM agent_relay_forwards').fetchone()
             self.assertEqual((fwd['thread_id'], fwd['reply_text']),('agent-thread-123','主人选择：B（否）'))
@@ -60,7 +61,104 @@ class CardTests(unittest.TestCase):
         cards.offer_ask(self.root,'private_bot',self.owner,ask2,['继续'])
         with business.db(self.root,True) as c:
             self.assertTrue(agent_relay.intake_reply(c,self.root,_make_item(self.owner,'reply','A-BEEF 继续'),time.time()))
-        self.assertFalse(self.click('A'))
+        self.assertFalse(self.click('submit',choice='A'))
+
+    def test_long_options_use_vertical_vote_card_and_custom_reply_flow(self):
+        opts = [
+            '尺度与质感达标，可定稿/推下一步',
+            '尺度OK，局部质感或图标再微调',
+            '按我的具体意见重改',
+        ]
+        ask = agent_relay.register_ask(
+            self.root, thread_id='agent-thread-hud', body='断点确认\n请确认 HUD 方向',
+            session_code='A-CEAE', title='雾山 PC 2K+ 3A HUD', chatid=self.owner, options=opts,
+        )
+        cards.offer_ask(self.root, 'private_bot', self.owner, ask, opts)
+        wire = self.sent[-1]
+        self.assertEqual(wire['card_type'], 'vote_interaction')
+        self.assertNotIn('button_list', wire)
+        self.assertIn('desc', wire['main_title'])
+        texts = [o['text'] for o in wire['checkbox']['option_list']]
+        self.assertEqual(texts[:3], [f'[A] {opts[0]}', f'[B] {opts[1]}', f'[C] {opts[2]}'])
+        self.assertEqual(wire['checkbox']['option_list'][3]['id'], '__custom__')
+        self.assertTrue(texts[3].startswith('✍️ 自定义回复'))
+
+        # Selecting '✍️ 自定义回复' locks card & arms pending_custom_replies without waking Agent prematurely
+        self.assertTrue(self.click('submit', choice='__custom__'))
+        with business.db(self.root, True) as c:
+            self.assertIsNone(c.execute('SELECT 1 FROM agent_relay_forwards').fetchone())
+            pending = c.execute('SELECT * FROM pending_custom_replies').fetchone()
+            self.assertEqual((pending['kind'], pending['target_ref'], pending['session_code']),
+                             ('agent_ask', 'agent-thread-hud', 'A-CEAE'))
+            # Even if Focus Chat is active on another thread, the armed custom reply wins once
+            focus_chat._upsert_focus_session(c, self.owner, 'private_bot', 'other-focus-thread', '其他会话', 'p', None, time.time())
+            # 【新任务】 explicitly bypasses custom reply without consuming the pending slot
+            new_item = _make_item(self.owner, 'force-new-1', '【新任务】顺便查一下天气')
+            new_row = {'chattype': 'single', 'chatid': self.owner, 'sender': self.owner, 'bot_channel': 'private_bot'}
+            business.insert_source(c, new_item)
+            business.ingest_new(c, self.root, new_row, new_item, time.time())
+            self.assertIsNotNone(c.execute('SELECT 1 FROM pending_custom_replies').fetchone())
+
+            # Next plain free-form message routes directly to A-CEAE and clears pending_custom_replies
+            reply_item = _make_item(self.owner, 'custom-msg-1', '我希望把血条移到左下角，整体透明度调到75%')
+            business.insert_source(c, reply_item)
+            business.ingest_new(c, self.root, new_row, reply_item, time.time())
+            self.assertIsNone(c.execute('SELECT 1 FROM pending_custom_replies').fetchone())
+            fwd = c.execute("SELECT * FROM agent_relay_forwards WHERE mid='custom-msg-1'").fetchone()
+            self.assertIsNotNone(fwd)
+            self.assertEqual((fwd['thread_id'], fwd['match_kind'], fwd['reply_text']),
+                             ('agent-thread-hud', 'card_custom', '我希望把血条移到左下角，整体透明度调到75%'))
+
+    def test_skip_card_direct_quote_and_cancel_custom_reply(self):
+        opts = ['方案A', '方案B']
+        ask = agent_relay.register_ask(
+            self.root, thread_id='agent-thread-quote', body='请确认方案\n—— 来自 Agent〔A-1234〕 · 标题 | threadId: agent-thread-quote',
+            session_code='A-1234', title='标题', chatid=self.owner, options=opts,
+        )
+        cards.offer_ask(self.root, 'private_bot', self.owner, ask, opts)
+        # Arm custom reply, then test '取消回复'
+        self.assertTrue(self.click('submit', choice='__custom__'))
+        row = {'chattype': 'single', 'chatid': self.owner, 'sender': self.owner, 'bot_channel': 'private_bot'}
+        with business.db(self.root, True) as c:
+            cancel_item = _make_item(self.owner, 'cancel-custom-1', '取消回复')
+            business.insert_source(c, cancel_item)
+            business.ingest_new(c, self.root, row, cancel_item, time.time())
+            self.assertIsNone(c.execute('SELECT 1 FROM pending_custom_replies').fetchone())
+
+        # Push a second ask card and skip the card completely by quoting the card header 'A-1234 · 标题'
+        ask2 = agent_relay.register_ask(
+            self.root, thread_id='agent-thread-quote', body='请确认方案2',
+            session_code='A-1234', title='标题', chatid=self.owner, options=opts,
+        )
+        cards.offer_ask(self.root, 'private_bot', self.owner, ask2, opts)
+        quoted_item = _make_item(self.owner, 'direct-quote-1', '不用选项，直接按极简暗色做')
+        quoted_item['quotes'] = ['[卡片] A-1234 · 标题']
+        with business.db(self.root, True) as c:
+            business.insert_source(c, quoted_item)
+            self.assertTrue(agent_relay.intake_reply(c, self.root, quoted_item, time.time()))
+            fwd = c.execute("SELECT * FROM agent_relay_forwards WHERE mid='direct-quote-1'").fetchone()
+            self.assertEqual((fwd['thread_id'], fwd['reply_text']), ('agent-thread-quote', '不用选项，直接按极简暗色做'))
+            st = c.execute('SELECT state FROM interactive_cards WHERE task_id=?', (self.sent[-1]['task_id'],)).fetchone()[0]
+            self.assertEqual(st, 'superseded')
+
+    def test_single_clarify_card_custom_reply(self):
+        questions = [{'question': '保留哪版落脚？', 'options': ['较早落脚', '较晚落脚']}]
+        with business.db(self.root, True) as c:
+            clarifications.open_question(c, self.cid, thread_id=None, chat=self.owner, sender=self.owner,
+                                         origin='pregate', reason='选择', questions=questions, bot_channel='private_bot')
+            qid = c.execute('SELECT qid FROM clarifications').fetchone()[0]
+        cards.after_receipt(self.root, self.case, 'clarify:' + qid, '正文', 'private_bot', self.owner)
+        self.assertEqual(self.sent[-1]['card_type'], 'vote_interaction')
+        self.assertEqual(self.sent[-1]['checkbox']['option_list'][-1]['id'], '__custom__')
+        self.assertTrue(self.click('submit', q0='__custom__'))
+        row = {'chattype': 'single', 'chatid': self.owner, 'sender': self.owner, 'bot_channel': 'private_bot'}
+        with business.db(self.root, True) as c:
+            self.assertEqual(c.execute('SELECT state FROM clarifications WHERE qid=?', (qid,)).fetchone()[0], 'open')
+            ans_item = _make_item(self.owner, 'clarify-custom-1', '两版都不要，落地帧提前 3 帧并加缓冲')
+            business.insert_source(c, ans_item)
+            business.ingest_new(c, self.root, row, ans_item, time.time())
+            q_row = c.execute('SELECT state, answer_text FROM clarifications WHERE qid=?', (qid,)).fetchone()
+            self.assertEqual((q_row['state'], q_row['answer_text']), ('answered', '两版都不要，落地帧提前 3 帧并加缓冲'))
 
     def test_invalid_task_and_expired_card(self):
         with business.db(self.root,True) as c:

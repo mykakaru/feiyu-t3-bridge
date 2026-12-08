@@ -1702,7 +1702,7 @@ def _handle_update_command(root, cmd):
         return 'update_checked'
     if cmd['arg'] == 'check':
         send_markdown_chunked(root, owner, f"v{version}\n{snap['latest_notes']}")
-        card = cards.buttons('更新肥鱼桥', [('apply', f'🚀 立即更新到 v{version}'), ('later', '稍后再说')])
+        card = cards.buttons(f'更新肥鱼桥 v{version}', [('apply', '立即更新'), ('later', '稍后再说')], desc='预检通过后自动热重载')
         cards.offer(root, 'bridge_update', 'private_bot', owner, version, card)
         return 'update_checked'
     if cmd['arg'] not in ('apply', 'force', version):

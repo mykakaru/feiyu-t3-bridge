@@ -1,15 +1,13 @@
 {
-  "version": "1.2.0",
-  "tag": "v1.2.0",
-  "released_at": "2026-12-07",
+  "version": "1.2.1",
+  "tag": "v1.2.1",
+  "released_at": "2026-12-08",
   "repo": "mykakaru/feiyu-t3-bridge",
-  "title": "v1.2.0 · 企微原生交互卡片、单气泡实时流式、可控专注连聊与手机零变砖热更新",
+  "title": "v1.2.1 · 交互卡片纵向全宽防截断排版与内置自定义回复闭环",
   "highlights": [
-    "全链路企微原生交互卡片 + 点击原地锁卡 + SQLite 单次原子消费：支持 A-XXXX 提问选项、Q-XXXX 澄清、F-xxxxxx 群友提问拟稿/忽略、D-xxxx 群草稿一键发群及【看状态】快捷操作（保留引用打字双通道）。",
-    "单气泡实时流式进度（replyStream）：克劳德私聊支持 3 秒节流原地刷新开工思路、Todo 步骤、子代理与改文件数，9 分钟内完结原地变为最终答复，超时或遇追问自动封口转独立通知。",
-    "克劳德专属可控专注连聊（Focus Chat）与手机窄屏精简历史（/log · A 记录）：支持 /ls 卡片切入免引用连聊、WebSocket steer_active 实时引导与默认 45 分钟空闲自动退焦防串台。",
-    "手机远程检查与零变砖热更新（/bridge-version · /update check · /update）：落盘前在隔离目录全量执行 py_compile、node --check 与 csc.exe 预编译门禁，新守护上线鉴权就绪后自动回推确认。",
-    "可选桌面版 Antigravity.exe 官方 Sidecar 双引擎适配（sidecar/wecom_bridge_sidecar）：纯 127.0.0.1 回环 + 256-bit Bearer 鉴权，未启用时零开销。"
+    "修复多选项卡片横排挤压截断：Agent 提问卡（A-XXXX）与单题追问卡（Q-XXXX）全面改为纵向全宽 vote_interaction 单选列表，完整展示中文长选项，不再缩成 [A] ... [B] ... [C] ...",
+    "内置「✍️ 自定义回复（直接打字/发语音说）」选项：点选后原地锁卡为「已选：自定义回复」且不提前空唤醒 Agent，直接发送下一条文字、语音或图片即可免引用精准转交（发「取消回复」可随时放弃）。",
+    "增强跳过卡片直引回复：支持直接跳过选项卡引用上方 Agent 正文或卡片头（A-XXXX · 标题）自由表达期望，自动作废旧卡片并清理待回复锁定；二元按钮卡（F-xxxxxx / D-xxxx / 热更新）统一精简为 4 字防截断文案。"
   ],
-  "notes": "## 新功能与核心升级\n\n- **全场景企微原生交互卡片（`interactive_cards.py` + `card_ipc.cjs`）**：\n  - 双 Bot（克劳德 & 大肥鱼主人私聊）统一支持 `button_interaction`、`vote_interaction`、`multiple_interaction` 主动推卡与 5 秒内 `updateTemplateCard` 原地锁卡；已发卡模板落盘至 `sent-cards/`，跨接收器重启仍可正常锁卡。\n  - `business.sqlite3` 持久化绑定与单次原子消费（文本/引用先答复后旧卡片自动失效 `superseded`），无缝覆盖 `ask --option`（`A-XXXX`）、`Q-XXXX` 澄清、`F-xxxxxx` 群友 `@` 分流、`D-xxxx` 群草稿审稿发群与 `【看状态】` 看板快捷动作。\n- **单气泡实时流式仪表盘（`replyStream` + `case_streams.py` + `engine_router.py`）**：\n  - 只读提取 T3 `statev2.sqlite` 实时步骤（Todo 清单、工具步数、修改文件、活跃子代理），结合 `case-note --kind plan` 开工思路在同一气泡内每 3 秒动态刷新，9 分钟内完成原地替换为最终答复；超 9 分钟或遇 `ASK`/`blocker` 自动封口并切回主动推送以触发手机通知。\n- **状态看板增强与窄屏精简历史（`status_board.py`）**：\n  - `A 进度` / `A 详情` 新增 0 Token 实时步骤与改文件遥测；新增 `A 记录`（自动按轮次去重、折叠 >3 行代码块、拍平宽表格）与 `A 展开`（查看完整记录）。\n- **克劳德专属可控专注连聊（`focus_chat.py`）**：\n  - 支持 `/ls` 点卡切入、`/new` 三下拉建单、`/log`、`/who`、`/stop`、`/exit`；按 `(bot_channel, owner_chat)` 严格隔离双 Bot，内置默认 **45 分钟空闲自动退焦**（`focus_idle_ttl_seconds=2700`）与 `steer_active` 实时引导，保留全部显式指令逃逸优先级。\n- **零变砖热更新门禁与手机远控（`bridge_updater.py` + `bridge_daemon.py`）**：\n  - 新增 `/bridge-version`（`【桥版本】`）、`/update check`（`【检查桥更新】`）、`/update`（`【更新肥鱼桥】`）；覆盖线上首个文件前强制在临时目录完成全量 `py_compile`、`node --check` 与 `csc.exe` 预编译校验，重启后由新 PID 守护确认通道鉴权就绪再推送 `✅ 肥鱼桥热重载完成`。\n- **可选 Antigravity Desktop Sidecar 双引擎（`antigravity_client.py` + `sidecar/wecom_bridge_sidecar`）**：支持按需挂载独立桌面版 `Antigravity.exe` 会话，未安装/未启动时零轮询零干扰。"
+  "notes": "## 交互体验修复与增强（v1.2.1）\n\n- **彻底解决选项卡片横排挤压截断（`interactive_cards.py` + `focus_chat.py`）**：\n  - 企微 `button_interaction` 会将所有按钮强行横排挤在同一行，导致 3 个中文选项在 PC 与手机端均被截断为 `[A] ...`、`[B] ...`、`[C] ...`。现将所有 `ask --option`（`A-XXXX`）与单题 `clarify`（`Q-XXXX`）配套卡片统一改为**纵向全宽 `vote_interaction` 单选列表**，每项独占整行并附带副标题提示；超长选项亦可结合上方完整问题正文对照阅读。\n  - 仅保留双按钮二元确认使用 `button_interaction`（`F-xxxxxx` 群友提问、`D-xxxx` 群草稿、`/update check` 版本更新），并将按钮文案统一收敛为 4 字精简短词（`快查拟稿`/`忽略此条`、`发往原群`/`作废不发`、`立即更新`/`稍后再说`），杜绝窄屏截断。\n- **新增卡片内置「✍️ 自定义回复」免引用捕获闭环（`interactive_cards.py` + `business_queue.py` + `card_ipc.cjs`）**：\n  - 所有 `A-XXXX` 提问卡与单题 `Q-XXXX` 追问卡末尾自动追加 **`✍️ 自定义回复（直接打字/发语音说）`** 选项。\n  - 点选提交后，卡片原地置灰并显示 **`已选：自定义回复`**，**不会**用空消息提前唤醒 Agent 浪费轮次，而是在当前私聊通道登记 30 分钟单次捕获窗口（`pending_custom_replies`）并回执提示；主人紧接着直接发送下一条文字、语音或图片/附件（无需长按引用），即自动精准转交对应 `A-XXXX` 或 `Q-XXXX`（即使当前开着其他线程的专注连聊也不会串台；支持发 `取消回复` 随时放弃，`【新任务】` 等显式指令正常逃逸）。\n- **增强跳过卡片直接引用回复（`agent_relay.py` + `clarifications.py`）**：\n  - 主人可完全跳过选项卡，直接引用卡片上方的 Agent 消息或卡片标题（`A-XXXX · ...`）输入自定义期望，桥接自动路由回原线程并将未点选卡片标记为 `superseded` 失效。"
 }

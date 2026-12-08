@@ -14,6 +14,10 @@ from identity import CLI_OWNER, resolve
 
 TASK = re.compile(r'[A-Za-z0-9_@-]{1,128}')
 OPTION = re.compile(r'[A-Za-z0-9_.-]{1,120}')
+CUSTOM_OPTION_KEY = '__custom__'
+CUSTOM_OPTION_LABEL = '✍️ 自定义回复（直接打字/发语音说）'
+CUSTOM_REPLY_TTL_SECONDS = 1800
+CANCEL_CUSTOM_REPLY_RE = re.compile(r'^(?:取消回复|取消自定义回复|放弃回复|/cancel[-_]?reply)[。！!\s]*$', re.I)
 
 
 def install(c):
@@ -22,6 +26,12 @@ def install(c):
         owner_chat TEXT NOT NULL, target_ref TEXT NOT NULL, payload_json TEXT NOT NULL,
         state TEXT NOT NULL DEFAULT 'open', created_at REAL NOT NULL, expires_at REAL,
         consumed_at REAL, consumed_by TEXT, result_detail TEXT)""")
+    c.execute("""CREATE TABLE IF NOT EXISTS pending_custom_replies(
+        bot_channel TEXT NOT NULL, owner_chat TEXT NOT NULL, kind TEXT NOT NULL,
+        target_ref TEXT NOT NULL, session_code TEXT NOT NULL DEFAULT '',
+        title TEXT NOT NULL DEFAULT '', ask_row_id INTEGER,
+        created_at REAL NOT NULL, expires_at REAL NOT NULL,
+        PRIMARY KEY(bot_channel, owner_chat))""")
     for table, column, kind, ref, open_state in (
             ('group_drafts','state','group_draft','draft_id','pending_confirm'),
             ('colleague_followups','status','colleague_followup','id','open'),
@@ -34,17 +44,23 @@ def install(c):
     c.execute('CREATE INDEX IF NOT EXISTS card_target ON interactive_cards(kind,target_ref,state)')
 
 
-def buttons(title, choices):
-    return {'card_type': 'button_interaction', 'main_title': {'title': title[:36]},
-            'button_list': [dict(text=label[:40], key=key, style=1) for key, label in choices]}
+def buttons(title, choices, *, desc=''):
+    main_title = {'title': title[:36]}
+    if desc:
+        main_title['desc'] = desc[:44]
+    return {'card_type': 'button_interaction', 'main_title': main_title,
+            'button_list': [dict(text=label[:20], key=key, style=1) for key, label in choices]}
 
 
-def select(title, questions, *, vote=False):
+def select(title, questions, *, vote=False, desc='', submit_text='确认'):
+    main_title = {'title': title[:36]}
+    if desc:
+        main_title['desc'] = desc[:44]
     card = dict(card_type='vote_interaction' if vote else 'multiple_interaction',
-                main_title={'title': title[:36]}, submit_button={'text': '确认', 'key': 'submit'})
+                main_title=main_title, submit_button={'text': submit_text[:10], 'key': 'submit'})
     selectors = []
     for key, label, choices in questions:
-        opts = [dict(id=k, text=v[:40]) for k, v in choices]
+        opts = [dict(id=k, text=v[:64]) for k, v in choices]
         selectors.append(dict(question_key=key, title=label[:30], selected_id=opts[0]['id'], option_list=opts))
     if vote:
         sel = selectors[0]
@@ -81,8 +97,32 @@ def register(c, kind, channel, owner, ref, card, data=None):
     return card
 
 
-def offer(root, kind, channel, owner, ref, card, data=None):
+def clear_pending_custom_reply(c, channel=None, owner=None, *, target_ref=None):
+    if not c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pending_custom_replies'").fetchone():
+        return
+    clauses, params = [], []
+    if channel:
+        clauses.append('bot_channel=?')
+        params.append(channel)
+    if owner:
+        clauses.append('owner_chat=?')
+        params.append(owner)
+    if target_ref:
+        clauses.append('target_ref=?')
+        params.append(target_ref)
+    if clauses:
+        c.execute(f"DELETE FROM pending_custom_replies WHERE {' AND '.join(clauses)}", params)
+
+
+def _send_wire_card(root, channel, target, wire):
     import bridge_control
+    import private_bot_control as pb
+    if channel == 'private_bot':
+        return pb.send_template_card(root, target, wire)
+    return bridge_control.send_owner_template_card(root, wire, chatid=target)
+
+
+def offer(root, kind, channel, owner, ref, card, data=None):
     import private_bot_control as pb
     try:
         target = pb.owner_ws_userid(root) if channel == 'feiyu' and owner == CLI_OWNER else owner
@@ -92,11 +132,14 @@ def offer(root, kind, channel, owner, ref, card, data=None):
             install(c)
             if kind == 'agent_ask' and c.execute("SELECT 1 FROM agent_relay_forwards WHERE ask_id=?", (data['ask_row_id'],)).fetchone():
                 return {'success': False, 'errcode': -7, 'errmsg': 'already_answered'}
+            if kind in ('agent_ask', 'clarify'):
+                clear_pending_custom_reply(c, channel, target, target_ref=ref)
             wire = register(c, kind, channel, target, ref, card, dict(data or {}, source_chat=owner))
-        if channel == 'private_bot':
-            res = pb.send_template_card(root, target, wire)
-        else:
-            res = bridge_control.send_owner_template_card(root, wire, chatid=target)
+        res = _send_wire_card(root, channel, target, wire)
+        if res.get('success') is False and res.get('errcode') not in (0, -3) and 'desc' in wire.get('main_title', {}):
+            fallback_wire = copy.deepcopy(wire)
+            fallback_wire['main_title'].pop('desc', None)
+            res = _send_wire_card(root, channel, target, fallback_wire)
         if res.get('success') is False and res.get('errcode') != -3:
             with business.db(root, True) as c:
                 c.execute("UPDATE interactive_cards SET state='unavailable' WHERE task_id=? AND state='open'", (wire['task_id'],))
@@ -107,9 +150,15 @@ def offer(root, kind, channel, owner, ref, card, data=None):
 
 
 def offer_ask(root, channel, owner, ask, options):
-    choices = [(chr(65+i), f'[{chr(65+i)}] {text}') for i, text in enumerate(options)]
+    # Always use vertical full-width vote_interaction (never horizontal button_interaction)
+    # so Chinese options never get squeezed into "[A] ... [B] ... [C] ...", and include a
+    # built-in custom-reply radio row so the owner can answer freely without quoting.
+    choices = [(chr(65 + i), f'[{chr(65 + i)}] {text}') for i, text in enumerate(options)]
+    has_long = any(len(label) > 26 for _, label in choices)
+    choices.append((CUSTOM_OPTION_KEY, CUSTOM_OPTION_LABEL))
     title = f"{ask['session_code']} · {ask.get('title') or '请选择'}"
-    card = buttons(title, choices) if all(len(v) <= 20 for _, v in choices) else select(title, [('choice','选择',choices)], vote=True)
+    desc = '长选项全文见上方消息；选自定义或引用上文可直说' if has_long else '点选提交；选「自定义回复」或引用上文可自由直说'
+    card = select(title, [('choice', '选择', choices)], vote=True, desc=desc, submit_text='确认提交')
     return offer(root, 'agent_ask', channel, owner, ask['thread_id'], card,
                  dict(thread_id=ask['thread_id'], session_code=ask['session_code'], options=options, ask_row_id=ask['id']))
 
@@ -130,12 +179,19 @@ def after_receipt(root, case, phase, text, channel, target):
                 opts = q.get('options') if isinstance(q, dict) else None
                 if not isinstance(opts, list) or not 2 <= len(opts) <= (20 if len(raw) == 1 else 10):
                     return
-                qs.append((f'q{i}', str(q.get('question') or q.get('text') or ref),
-                           [(str(idx), str(v)) for idx,v in enumerate(opts)]))
-            spec = ('clarify', ref, select(ref, qs, vote=len(qs)==1), {'questions': raw})
+                q_label = str(q.get('question') or q.get('text') or ref).strip() or ref
+                choices = [(str(idx), str(v)) for idx, v in enumerate(opts)]
+                if len(raw) == 1 and len(choices) < 20:
+                    choices.append((CUSTOM_OPTION_KEY, CUSTOM_OPTION_LABEL))
+                qs.append((f'q{i}', q_label, choices))
+            single = len(qs) == 1
+            card_title = f"{ref} · {qs[0][1]}" if single and qs[0][1] != ref else ref
+            desc = '点选提交；选「自定义回复」或引用上文可自由直说' if single else '也可跳过卡片，直接引用上方消息自由回复'
+            spec = ('clarify', ref, select(card_title, qs, vote=single, desc=desc, submit_text='确认提交' if single else '确认'),
+                    {'questions': raw})
         elif phase == 'colleague_push':
             ref = json.loads(case['body'])['followup_id']
-            card = buttons('群友提问 F-' + ref[-6:].upper(), [('draft','🤖 Agent快查拟稿'),('ignore','🚫 忽略此条')])
+            card = buttons('群友提问 F-' + ref[-6:].upper(), [('draft', '快查拟稿'), ('ignore', '忽略此条')], desc='也可引用上文直回原群')
             card['task_id'] = f'fup_{ref[-12:]}_{secrets.token_hex(6)}'
             spec = ('colleague_followup', ref, card, {})
         elif phase == 'final':
@@ -143,7 +199,7 @@ def after_receipt(root, case, phase, text, channel, target):
             if not row or row['draft_id'] not in text:
                 return
             card = buttons('草稿 ' + row['draft_id'] + ' · ' + row['target_chat_name'],
-                           [('send','✅ 一键发往原群'),('cancel','🚫 作废不发')])
+                           [('send', '发往原群'), ('cancel', '作废不发')], desc='引用上文可修改后重发')
             spec = ('group_draft', row['draft_id'], card, {k:row[k] for k in ('draft_id','case_id','body_sha256','target_chat_id','target_chat_name','owner_chat')})
         elif phase == 'first' and '—— 看板〔' in text:
             board = c.execute('SELECT board_id FROM status_boards WHERE body=? AND bot_channel=? AND chatid=?',
@@ -219,6 +275,25 @@ def _dispatch(c, root, row, ev, p, key, choices, now):
         if (not ask or json.loads(ask['options_json']) != p['options'] or c.execute(
                 'SELECT 1 FROM agent_relay_forwards WHERE ask_id=?',(ask['id'],)).fetchone()):
             raise ValueError('ask_changed')
+        if opt == CUSTOM_OPTION_KEY:
+            install(c)
+            c.execute("""INSERT OR REPLACE INTO pending_custom_replies(
+                bot_channel, owner_chat, kind, target_ref, session_code, title, ask_row_id, created_at, expires_at
+            ) VALUES(?,?,?,?,?,?,?,?,?)""", (
+                channel, owner, 'agent_ask', ref, ask['session_code'], ask['title'] or '', ask['id'],
+                now, now + CUSTOM_REPLY_TTL_SECONDS,
+            ))
+            c.execute("UPDATE interactive_cards SET result_detail='awaiting_custom_reply' WHERE task_id=?", (row['task_id'],))
+            supersede(c, kind, ref)
+            label = f'〔{ask["session_code"]}〕（{ask["title"]}）' if ask['title'] else f'〔{ask["session_code"]}〕'
+            msg = f'✍️ 已锁定 {label}——请直接发送你的具体期望（支持文字、语音或图片，无需引用；发「取消回复」可放弃）。'
+            chat_feedback.install(c)
+            item['direct'] = '[卡片选择：自定义回复]'
+            business.insert_source(c, item)
+            cid = business.make_case(c, item, 'control', category='control', note=msg, bot_channel=channel)
+            agent_relay._queue_control_receipt(c, cid, msg, now)
+            return
+        clear_pending_custom_reply(c, channel, owner, target_ref=ref)
         answer = agent_relay.expand_selection(opt, ask['options_json'])
         item['direct'] = answer
         business.insert_source(c,item)
@@ -231,6 +306,24 @@ def _dispatch(c, root, row, ev, p, key, choices, now):
         q = c.execute("SELECT * FROM clarifications WHERE qid=? AND state='open'", (ref,)).fetchone()
         if not q or json.loads(q['questions_json']) != p['questions']:
             raise ValueError('question_changed')
+        if len(p['questions']) == 1 and choices.get('q0') == CUSTOM_OPTION_KEY:
+            install(c)
+            c.execute("""INSERT OR REPLACE INTO pending_custom_replies(
+                bot_channel, owner_chat, kind, target_ref, session_code, title, ask_row_id, created_at, expires_at
+            ) VALUES(?,?,?,?,?,?,NULL,?,?)""", (
+                channel, owner, 'clarify', ref, ref, q['case_id'][-7:],
+                now, now + CUSTOM_REPLY_TTL_SECONDS,
+            ))
+            c.execute("UPDATE interactive_cards SET result_detail='awaiting_custom_reply' WHERE task_id=?", (row['task_id'],))
+            supersede(c, kind, ref)
+            msg = f'✍️ 已锁定追问 {ref}（事项〔{q["case_id"][-7:]}〕）——请直接发送你的具体期望（支持文字、语音或图片，无需引用；发「取消回复」可放弃）。'
+            chat_feedback.install(c)
+            item['direct'] = '[卡片选择：自定义回复]'
+            business.insert_source(c, item)
+            cid = business.make_case(c, item, 'control', category='control', note=msg, bot_channel=channel)
+            agent_relay._queue_control_receipt(c, cid, msg, now)
+            return
+        clear_pending_custom_reply(c, channel, owner, target_ref=ref)
         answer = '\n'.join(str(question['options'][int(choices[f'q{i}'])]) for i,question in enumerate(p['questions']))
         clarifications.accept_answer(c, q, mid, answer, now)
     elif kind == 'status_board':
@@ -301,6 +394,107 @@ def consume(root, ev):
             return False
         _dispatch(c,root,row,ev,payload,key,choices,now)
     return True
+
+
+def intake_custom_reply(c, root, item, epoch, bot_channel):
+    """Consume the owner's next free-form private message after selecting '✍️ 自定义回复' on a card."""
+    import agent_relay
+    import chat_feedback
+    import clarifications
+    import focus_chat
+
+    if item.get('chattype') != 'single' or item.get('sender') != item.get('chatid') or not resolve(root, item.get('sender'))['is_owner']:
+        return False
+    install(c)
+    owner = item['chatid']
+    pending = c.execute(
+        'SELECT * FROM pending_custom_replies WHERE bot_channel=? AND owner_chat=?',
+        (bot_channel, owner),
+    ).fetchone()
+    if not pending:
+        return False
+    if epoch >= float(pending['expires_at']):
+        c.execute('DELETE FROM pending_custom_replies WHERE bot_channel=? AND owner_chat=?', (bot_channel, owner))
+        return False
+
+    direct = (item.get('direct') or '').strip()
+    quotes = [q.strip() for q in (item.get('quotes') or []) if isinstance(q, str) and q.strip()]
+    attachments = [a for a in (item.get('attachments') or []) if isinstance(a, dict) and not a.get('quoted')]
+
+    if direct and not quotes and not attachments and CANCEL_CUSTOM_REPLY_RE.fullmatch(direct):
+        c.execute('DELETE FROM pending_custom_replies WHERE bot_channel=? AND owner_chat=?', (bot_channel, owner))
+        target_label = f'〔{pending["session_code"]}〕' if pending['kind'] == 'agent_ask' else f'追问 {pending["target_ref"]}'
+        msg = f'已取消对 {target_label} 的自定义回复等待（仍可随时引用原消息或带编号回复）。'
+        chat_feedback.install(c)
+        cid = business.make_case(c, item, 'control', category='control', note=msg, bot_channel=bot_channel)
+        agent_relay._queue_control_receipt(c, cid, msg, epoch)
+        return True
+
+    # Explicit quotes, explicit bridge/task/focus commands, or explicit target IDs bypass custom-reply capture.
+    if quotes:
+        return False
+    if direct:
+        if (agent_relay.RESERVED_BRIDGE_CMD_RE.match(direct)
+                or agent_relay.FORCE_NEW_TASK_RE.match(direct)
+                or clarifications.EXPLICIT_REPLY.fullmatch(direct)
+                or re.match(r'^(?:[@＠]大肥鱼[\s\u2005\u200b]*)?Q-[0-9a-f]{4,8}[\s：:,，]+', direct, re.I)
+                or agent_relay.has_explicit_agent_target(direct)):
+            return False
+        if business.enabled(root) and focus_chat.intake_command(c, root, item, epoch, bot_channel):
+            return True
+
+    if not direct and not attachments:
+        return False
+
+    c.execute('DELETE FROM pending_custom_replies WHERE bot_channel=? AND owner_chat=?', (bot_channel, owner))
+    if pending['kind'] == 'agent_ask':
+        agent_relay.install(c)
+        if c.execute('SELECT 1 FROM agent_relay_forwards WHERE mid=?', (item['msgid'],)).fetchone():
+            return True
+        ask = (
+            c.execute('SELECT * FROM agent_outbound_asks WHERE id=?', (pending['ask_row_id'],)).fetchone()
+            if pending['ask_row_id'] is not None else None
+        )
+        tid = pending['target_ref']
+        code = ((ask['session_code'] if ask else pending['session_code']) or agent_relay.derive_session_code(tid)).upper()
+        title = (ask['title'] if ask else pending['title']) or ''
+        if direct and ask:
+            reply_body = agent_relay.expand_selection(direct, ask['options_json'])
+        else:
+            reply_body = direct or '（主人发来附件作为自定义回复，请查看下方随附附件）'
+        quoted_summary = agent_relay._summarize_quote(ask['body'], max_chars=360) if ask else ''
+        supersede(c, 'agent_ask', tid)
+        cid = business.make_case(
+            c, item, 'agent_relay', category='agent_relay',
+            note=f'正在转交原 Agent〔{code}〕（{tid}）',
+            bot_channel=bot_channel,
+        )
+        c.execute(
+            """INSERT INTO agent_relay_forwards(
+                   mid, case_id, session_code, thread_id, title, ask_id, match_kind,
+                   reply_text, quoted_summary, state, attempts, due, created_at, updated_at
+               ) VALUES(?,?,?,?,?,?,'card_custom',?,?,'pending',0,?,?,?)""",
+            (item['msgid'], cid, code, tid, title, ask['id'] if ask else pending['ask_row_id'],
+             reply_body, quoted_summary, epoch, epoch, epoch),
+        )
+        return True
+
+    if pending['kind'] == 'clarify':
+        clarifications.install(c)
+        q = c.execute("SELECT * FROM clarifications WHERE qid=? AND state='open'", (pending['target_ref'],)).fetchone()
+        if not q:
+            return False
+        answer = direct or '（主人发来附件作为自定义回复，请结合本事项随附附件处理）'
+        if attachments:
+            att_lines = [
+                f"- {a.get('display_name') or a.get('type') or '附件'}"
+                + (f": {a['local_path']}" if a.get('local_path') else '')
+                for a in attachments
+            ]
+            answer = f'{answer}\n[随附附件]\n' + '\n'.join(att_lines)
+        return clarifications.accept_answer(c, q, item['msgid'], answer, epoch)
+
+    return False
 
 
 def ingest_card_events(root):

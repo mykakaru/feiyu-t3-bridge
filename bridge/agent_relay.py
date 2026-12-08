@@ -60,6 +60,10 @@ AGENT_FOOTER_LINE_RE = re.compile(
     r'^\s*(?:——|--|—)\s*来自\s*Agent〔A-[0-9a-f]{4,8}〕.*$',
     re.I | re.M,
 )
+AGENT_CARD_HEADER_SESSION_RE = re.compile(
+    r'^(?:\[(?:卡片|模板卡片)\]\s*)?(?:〔)?(A-[0-9a-f]{4,8})(?:〕)?(?:\s*[·•]|$)',
+    re.I,
+)
 
 # Never hijack Feiyu task receipts, clarification cards, group drafts, or colleague pushes.
 FEIYU_CARD_QUOTE_RE = re.compile(
@@ -416,13 +420,18 @@ def extract_quoted_thread_ids(quotes):
 
 
 def is_agent_ask_quote(quote):
-    """Return True if a quoted message carries an Agent-ask identity footer (never Feiyu receipts)."""
+    """Return True if a quoted message carries an Agent-ask identity footer or card header (never Feiyu receipts)."""
     if not isinstance(quote, str):
         return False
     q = quote.strip()
     if not q or FEIYU_CARD_QUOTE_RE.match(q):
         return False
-    return bool(_is_checkpoint(q) or AGENT_FOOTER_SESSION_RE.search(q) or AGENT_FOOTER_THREAD_RE.search(q))
+    return bool(
+        _is_checkpoint(q)
+        or AGENT_FOOTER_SESSION_RE.search(q)
+        or AGENT_FOOTER_THREAD_RE.search(q)
+        or AGENT_CARD_HEADER_SESSION_RE.match(q)
+    )
 
 
 def _extract_ids_from_fragment(fragment):
@@ -903,6 +912,8 @@ def _match_agent_quote(c, q, chatid, channel, text):
         return multi
     m_tid = AGENT_FOOTER_THREAD_RE.search(identity)
     m_code = AGENT_FOOTER_SESSION_RE.search(identity)
+    if not m_code and not footer:
+        m_code = AGENT_CARD_HEADER_SESSION_RE.match(q.strip())
     m_title = AGENT_FOOTER_TITLE_RE.search(identity)
     exact = c.execute(
         'SELECT * FROM agent_outbound_asks WHERE chatid=? AND bot_channel=? AND body_sha256=? ORDER BY id DESC LIMIT 1',
@@ -934,7 +945,7 @@ def _match_agent_quote(c, q, chatid, channel, text):
                 'title': title,
                 'ask_id': ask_row['id'] if ask_row else None,
                 'match_kind': 'quote_footer',
-                'reply_text': text,
+                'reply_text': expand_selection(text, ask_row['options_json']) if ask_row else text,
                 'quoted_summary': _summarize_quote(q),
             }
         if code:
@@ -1174,6 +1185,7 @@ def intake_reply(c, root, item, epoch):
 
     import interactive_cards
     interactive_cards.supersede(c, 'agent_ask', matched['thread_id'])
+    interactive_cards.clear_pending_custom_reply(c, bot_channel, item['chatid'], target_ref=matched['thread_id'])
     cid = make_case(
         c, item, 'agent_relay', category='agent_relay',
         note=f'正在转交原 Agent〔{matched["session_code"]}〕（{matched["thread_id"]}）',
