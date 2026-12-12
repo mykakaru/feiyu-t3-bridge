@@ -566,7 +566,8 @@ def _choose_recovery_target(root, failing_provider=''):
     candidates = [
         ('codex', 'gpt-6.2-sol', 'max', 'ultrafast'),
         ('antigravity', 'gemini-4-neon', 'high', None),
-        ('codex', 'gpt-6.2-astra', 'max', 'priority'),
+        ('codex', 'gpt-6.3-astra', 'high', 'default'),
+        ('codex', 'gpt-6.2-astra', 'high', 'default'),
         ('opencode', 'openai/gpt-6.2-sol', None, None),
     ]
     fail_p = str(failing_provider or '').lower()

@@ -134,8 +134,12 @@ def is_pool_exhausted(root, pool, *, now=None):
 
 def _choose(pool, lightweight, catalog, cooldowns):
     neon = ('antigravity', 'gemini-4-neon', 'high', None)
-    gpt = ('codex', 'gpt-6.2-sol', 'medium', None) if lightweight and pool == GEMINI else ('codex', 'gpt-6.2-astra', 'high', None)
-    candidates = {SHARED: [neon, gpt], GEMINI: [gpt], CODEX: [neon]}.get(pool, [])
+    astra = [
+        ('codex', 'gpt-6.3-astra', 'high', None),
+        ('codex', 'gpt-6.2-astra', 'high', None),
+    ]
+    gemini_targets = [('codex', 'gpt-6.2-sol', 'medium', None)] if lightweight else astra
+    candidates = {SHARED: [neon, *astra], GEMINI: gemini_targets, CODEX: [neon]}.get(pool, [])
     for provider, model, effort, tier in candidates:
         target_pool = pool_for_model(provider, model)
         if target_pool in cooldowns or not catalog['providers'].get(provider, {}).get('enabled'):

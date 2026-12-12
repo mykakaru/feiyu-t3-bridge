@@ -85,7 +85,12 @@ def options(root):
                     'service_tiers': ['default', 'priority', 'ultrafast'] if model.lower() == 'gpt-6.2-sol' else (['default', 'priority'] if provider == 'codex' else []),
                     'default_service_tier': 'default' if provider == 'codex' else None,
                 })
-    return choices
+    # A catalog may list persistent first or mark it as current. Require an explicit request.
+    return [
+        {**row, 'default': next((e for e in row['efforts'] if e != 'persistent'), None)}
+        if row.get('default') == 'persistent' else row
+        for row in choices
+    ]
 
 
 # Flexible leading tag stripping (no 【agent】/【dot】/【小爱】 routing prefixes!)
@@ -109,7 +114,7 @@ IMPERATIVE_MODEL = re.compile(
     r'|gpt-[a-z0-9.-]+'
     r'|gemini-[a-z0-9.-]+'
     r')'
-    r'(?:[\s/·-]*(?:xhigh|ultra|max|high|medium|low))?'
+    r'(?:[\s/·-]*(?:persistent|xhigh|ultra|max|high|medium|low))?'
     r'(?:[\s/·-]*(?:ultrafast|priority|fast))?)',
     re.I,
 )
@@ -117,7 +122,7 @@ IMPERATIVE_MODEL = re.compile(
 # Tokenized parser for a single model spec string like "6.2solmax ultrafast", "gpt-6.2-astra max", "neon", "hydrogen high"
 FUSED_GPT = re.compile(
     r'^(?:gpt[- ]?)?(?P<ver>[56](?:\.[0-9]+)?)\s*[-]?\s*(?P<fam>astra|sol|terra|luna)'
-    r'(?:[\s/·-]*(?P<eff>xhigh|ultra|max|high|medium|low))?'
+    r'(?:[\s/·-]*(?P<eff>persistent|xhigh|ultra|max|high|medium|low))?'
     r'(?:[\s/·-]*(?P<tier>ultrafast|priority|fast|default))?$',
     re.I,
 )

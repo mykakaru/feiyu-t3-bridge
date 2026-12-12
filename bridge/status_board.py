@@ -807,10 +807,11 @@ def _resolve_target_model(root, source_meta, override_spec=None):
             want_eff = opts.get(opt_id)
             if want_eff in efforts:
                 clean_opts[opt_id] = want_eff
-            elif entry.get('default') in efforts:
-                clean_opts[opt_id] = entry['default']
-            elif efforts:
-                clean_opts[opt_id] = efforts[0]
+            else:
+                automatic = [e for e in efforts if e != 'persistent']
+                if automatic:
+                    default = entry.get('default')
+                    clean_opts[opt_id] = default if default in automatic else automatic[0]
         tier = opts.get('serviceTier')
         if tier and tier in (entry.get('service_tiers') or []):
             clean_opts['serviceTier'] = tier
@@ -835,6 +836,7 @@ def _resolve_target_model(root, source_meta, override_spec=None):
             fallbacks.append((raw.get('provider') or '', raw['model'], f_opts))
     fallbacks.extend([
         ('antigravity', 'gemini-4-neon', {'thought_level': 'high'}),
+        ('codex', 'gpt-6.3-astra', {'reasoningEffort': 'high'}),
         ('codex', 'gpt-6.2-astra', {'reasoningEffort': 'high'}),
         ('antigravity', 'gemini-4-hydrogen', {'thought_level': 'high'}),
     ])

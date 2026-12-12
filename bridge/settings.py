@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 import tempfile
 
-EFFORTS = {'none', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'}
+EFFORTS = {'none', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'}
 SERVICE_TIERS = {'default', 'priority', 'ultrafast'}
 MODEL_ID = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9._/-]{0,119}')
 PROVIDER_ID = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9._-]{0,39}')

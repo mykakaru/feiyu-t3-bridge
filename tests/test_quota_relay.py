@@ -159,6 +159,20 @@ class RelayTests(unittest.TestCase):
         outcome = client.wait_for_thread(self.root,'opus',show_fn=lambda *a,**kw:info)
         self.assertEqual(outcome['reply'],'')
 
+    def test_astra_preference_and_legacy_catalog_fallback(self):
+        for versions in [('6.2', '6.3'), ('6.2',)]:
+            models = [dict(provider='codex', id=f'gpt-{v}-astra', option_id='reasoningEffort',
+                           efforts=['high', 'persistent']) for v in versions]
+            models.append(dict(provider='codex', id='gpt-6.2-sol', option_id='reasoningEffort', efforts=['medium']))
+            self.catalog.return_value = {'providers': {'codex': {'enabled': True}}, 'models': models}
+            for pool in (relay.GEMINI, relay.SHARED):
+                with self.subTest(versions=versions, pool=pool):
+                    target = relay.choose_relay_target(self.root, pool)
+                    self.assertEqual(target['model'], f'gpt-{versions[-1]}-astra')
+                    self.assertEqual(target['options'], {'reasoningEffort': 'high'})
+            light = relay.choose_relay_target(self.root, relay.GEMINI, lightweight=True)
+            self.assertEqual((light['model'], light['options']), ('gpt-6.2-sol', {'reasoningEffort': 'medium'}))
+
     def test_missing_catalog_and_option_downgrade(self):
         self.cool(relay.GEMINI)
         chosen = relay.choose_relay_target(self.root,relay.SHARED)

@@ -1,13 +1,13 @@
 {
-  "version": "1.2.1",
-  "tag": "v1.2.1",
-  "released_at": "2026-12-08",
+  "version": "1.2.2",
+  "tag": "v1.2.2",
+  "released_at": "2026-12-12",
   "repo": "mykakaru/feiyu-t3-bridge",
-  "title": "v1.2.1 · 交互卡片纵向全宽防截断排版与内置自定义回复闭环",
+  "title": "v1.2.2 · 支持 GPT-6.3 Astra 和显式指定 persistent 档位",
   "highlights": [
-    "修复多选项卡片横排挤压截断：Agent 提问卡（A-XXXX）与单题追问卡（Q-XXXX）全面改为纵向全宽 vote_interaction 单选列表，完整展示中文长选项，不再缩成 [A] ... [B] ... [C] ...",
-    "内置「✍️ 自定义回复（直接打字/发语音说）」选项：点选后原地锁卡为「已选：自定义回复」且不提前空唤醒 Agent，直接发送下一条文字、语音或图片即可免引用精准转交（发「取消回复」可随时放弃）。",
-    "增强跳过卡片直引回复：支持直接跳过选项卡引用上方 Agent 正文或卡片头（A-XXXX · 标题）自由表达期望，自动作废旧卡片并清理待回复锁定；二元按钮卡（F-xxxxxx / D-xxxx / 热更新）统一精简为 4 字防截断文案。"
+    "常规任务转交 Codex 时优先使用 GPT-6.3 Astra high，旧目录自动回退至 GPT-6.2 Astra high。",
+    "轻量 Gemini 任务仍转交 GPT-6.2 Sol medium。",
+    "主人可在模型标签或自然语言指令中明确指定 persistent，桥不会自动选择该档位。"
   ],
-  "notes": "## 交互体验修复与增强（v1.2.1）\n\n- **彻底解决选项卡片横排挤压截断（`interactive_cards.py` + `focus_chat.py`）**：\n  - 企微 `button_interaction` 会将所有按钮强行横排挤在同一行，导致 3 个中文选项在 PC 与手机端均被截断为 `[A] ...`、`[B] ...`、`[C] ...`。现将所有 `ask --option`（`A-XXXX`）与单题 `clarify`（`Q-XXXX`）配套卡片统一改为**纵向全宽 `vote_interaction` 单选列表**，每项独占整行并附带副标题提示；超长选项亦可结合上方完整问题正文对照阅读。\n  - 仅保留双按钮二元确认使用 `button_interaction`（`F-xxxxxx` 群友提问、`D-xxxx` 群草稿、`/update check` 版本更新），并将按钮文案统一收敛为 4 字精简短词（`快查拟稿`/`忽略此条`、`发往原群`/`作废不发`、`立即更新`/`稍后再说`），杜绝窄屏截断。\n- **新增卡片内置「✍️ 自定义回复」免引用捕获闭环（`interactive_cards.py` + `business_queue.py` + `card_ipc.cjs`）**：\n  - 所有 `A-XXXX` 提问卡与单题 `Q-XXXX` 追问卡末尾自动追加 **`✍️ 自定义回复（直接打字/发语音说）`** 选项。\n  - 点选提交后，卡片原地置灰并显示 **`已选：自定义回复`**，**不会**用空消息提前唤醒 Agent 浪费轮次，而是在当前私聊通道登记 30 分钟单次捕获窗口（`pending_custom_replies`）并回执提示；主人紧接着直接发送下一条文字、语音或图片/附件（无需长按引用），即自动精准转交对应 `A-XXXX` 或 `Q-XXXX`（即使当前开着其他线程的专注连聊也不会串台；支持发 `取消回复` 随时放弃，`【新任务】` 等显式指令正常逃逸）。\n- **增强跳过卡片直接引用回复（`agent_relay.py` + `clarifications.py`）**：\n  - 主人可完全跳过选项卡，直接引用卡片上方的 Agent 消息或卡片标题（`A-XXXX · ...`）输入自定义期望，桥接自动路由回原线程并将未点选卡片标记为 `superseded` 失效。"
+  "notes": "## GPT-6.3 Astra 路由与档位选择（v1.2.2）\n\n- **额度用尽后的接力**。常规任务转交 Codex 时优先选择 `gpt-6.3-astra high`。目录没有该模型时，继续使用 `gpt-6.2-astra high`。轻量 Gemini 任务仍使用 `gpt-6.2-sol medium`。\n- **线程恢复与状态面板**。在原有候选顺序中，GPT-6.3 Astra 排在 GPT-6.2 Astra 之前。桌面操作的原生模型候选列表和高档任务的委派示例也已更新。\n- **显式指定推理档位**。主人可以写 `【模型：gpt-6.3-astra high】`、`【模型：gpt-6.3-astra persistent】` 或 `用 6.3 astra persistent`。桥会检查当前模型目录是否支持所选档位。只有明确指定时才使用 `persistent`。"
 }
