@@ -268,6 +268,15 @@ def _progress_interval(config):
     return PROGRESS_DEFAULT_SECONDS
 
 
+def _progress_fibonacci_multiplier(slot):
+    if slot <= 1:
+        return 1
+    a, b = 1, 2
+    for _ in range(slot - 2):
+        a, b = b, a + b
+    return b
+
+
 def _progress_jobs_available(c, root):
     return pending_expiry.attach_native(c, root) and c.execute(
         "SELECT 1 FROM expiry_native.sqlite_master WHERE type='table' AND name='t3_jobs'"
@@ -435,14 +444,17 @@ def _promote_progress(c, root, now, config):
         previous = c.execute("""SELECT phase,state,finished FROM chat_receipts WHERE case_id=?
             AND phase GLOB 'progress:*' ORDER BY CAST(substr(phase, 10) AS INTEGER) DESC LIMIT 1""",
                              (cid,)).fetchone()
-        if previous and (previous['state'] in ('ready', 'waiting', 'sending')
-                         or now < (previous['finished'] or created) + interval):
+        if previous and previous['state'] in ('ready', 'waiting', 'sending'):
+            continue
+        slot = int(previous['phase'].split(':')[1]) + 1 if previous else 1
+        step_interval = interval * _progress_fibonacci_multiplier(slot)
+        anchor = (previous['finished'] or created) if previous else created
+        if now < anchor + step_interval:
             continue
         job = c.execute('SELECT * FROM expiry_native.t3_jobs WHERE msgid=?', (cid,)).fetchone()
         channel = _progress_channel(c, root, case, job)
         if channel:
             # One outstanding receipt per case. Missed intervals never cause a burst.
-            slot = int(previous['phase'].split(':')[1]) + 1 if previous else 1
             c.execute("""INSERT OR IGNORE INTO chat_receipts(case_id,phase,state,due,body)
                 VALUES(?,?,'ready',?,?)""", (cid, f'progress:{slot}', now, _progress_body(job, now - created, channel, config)))
 

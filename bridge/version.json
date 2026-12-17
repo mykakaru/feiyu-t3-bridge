@@ -1,13 +1,13 @@
 {
-  "version": "1.2.2",
-  "tag": "v1.2.2",
-  "released_at": "2026-12-12",
+  "version": "1.2.3",
+  "tag": "v1.2.3",
+  "released_at": "2026-12-18",
   "repo": "mykakaru/feiyu-t3-bridge",
-  "title": "v1.2.2 · 支持 GPT-6.3 Astra 和显式指定 persistent 档位",
+  "title": "v1.2.3 · 长程任务报平安改为斐波那契退避间隔",
   "highlights": [
-    "常规任务转交 Codex 时优先使用 GPT-6.3 Astra high，旧目录自动回退至 GPT-6.2 Astra high。",
-    "轻量 Gemini 任务仍转交 GPT-6.2 Sol medium。",
-    "主人可在模型标签或自然语言指令中明确指定 persistent，桥不会自动选择该档位。"
+    "长程任务进展通报由固定 30 分钟改为斐波那契退避间隔（1×, 2×, 3×, 5×, 8×... × 基数，默认间隔 30 / 60 / 90 / 150 / 240 分钟）。",
+    "保留单条在途与错过不连发保护，送达后自实际完成时刻按下一档斐波那契倍数计时。",
+    "progress_report_interval_seconds 继续作为基数间隔配置（设为 0 或负数关闭）。"
   ],
-  "notes": "## GPT-6.3 Astra 路由与档位选择（v1.2.2）\n\n- **额度用尽后的接力**。常规任务转交 Codex 时优先选择 `gpt-6.3-astra high`。目录没有该模型时，继续使用 `gpt-6.2-astra high`。轻量 Gemini 任务仍使用 `gpt-6.2-sol medium`。\n- **线程恢复与状态面板**。在原有候选顺序中，GPT-6.3 Astra 排在 GPT-6.2 Astra 之前。桌面操作的原生模型候选列表和高档任务的委派示例也已更新。\n- **显式指定推理档位**。主人可以写 `【模型：gpt-6.3-astra high】`、`【模型：gpt-6.3-astra persistent】` 或 `用 6.3 astra persistent`。桥会检查当前模型目录是否支持所选档位。只有明确指定时才使用 `persistent`。"
+  "notes": "## 长程任务斐波那契报平安（v1.2.3）\n\n- **斐波那契退避间隔（`bridge/chat_feedback.py`）**：长程排队或执行中的 T3 任务进展通报（`progress:<序号>`）不再按固定 30 分钟机械重复，改为以 `progress_report_interval_seconds`（默认 `1800` 秒 = 30 分钟）为基数，按 `1×, 2×, 3×, 5×, 8×, 13×...` 斐波那契序列递增等待间隔（默认相邻间隔依次为 30 分钟、60 分钟、90 分钟、150 分钟、240 分钟……，累计时间点约为 30m、1.5h、3h、5.5h、9.5h），前期及时确认存活，超长夜间任务不再刷屏打扰。\n- **防补发风暴与配置兼容**：维持最多 1 条在途进度回执且错过窗口不补发；长间隔恢复送达 1 条后，下一档按新序号对应的斐波那契倍数自送达时刻起算。将 `progress_report_interval_seconds` 设为 `<= 0` 仍可随时关闭。"
 }

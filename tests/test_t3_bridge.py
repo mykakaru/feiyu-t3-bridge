@@ -955,7 +955,7 @@ class FeiyuT3BridgeTests(unittest.TestCase):
         import group_relay
         import private_bot_control
 
-        room_id = 'wrk_fixture_group_03xxxxxxxxxx'
+        room_id = 'wrk_fixture_group_01xxxxxxxxxx'
         fake_sessions = {
             'sessions': [
                 {'chat_id': CLI_OWNER, 'chat_name': '纪光宇', 'chat_type': 'single', 'last_msg_time': '2026-11-21 14:00:00'},
@@ -1120,11 +1120,11 @@ class FeiyuT3BridgeTests(unittest.TestCase):
         """Model-assisted target_group judgment, local speaker clues, <=3 narrowing ASK, private cancel, and fail-closed verification."""
         import group_relay
 
-        room_ai = 'wrk_fixture_group_03xxxxxxxxxx'
-        room_rig = 'wrk_fixture_group_04xxxxxxxxxx'
-        room_peter = 'wrk_fixture_group_05xxxxxxxxxx'
-        room_gong = 'wrk_fixture_group_06xxxxxxxxxx'
-        room_grab = 'wrk_fixture_group_07xxxxxxxxxx'
+        room_ai = 'wrk_fixture_group_01xxxxxxxxxx'
+        room_rig = 'wrk_fixture_group_02xxxxxxxxxx'
+        room_peter = 'wrk_fixture_group_03xxxxxxxxxx'
+        room_gong = 'wrk_fixture_group_04xxxxxxxxxx'
+        room_grab = 'wrk_fixture_group_05xxxxxxxxxx'
 
         fake_sessions = {
             'sessions': [
@@ -1150,9 +1150,9 @@ class FeiyuT3BridgeTests(unittest.TestCase):
             raise AssertionError(f'unexpected cli call: {args}')
 
         # Seed local SQLite group sources so unnamed groups have real recent speaker/mention clues.
-        self.drop_msg('src_peter_1', '@大肥鱼 @peterle(乐一炜) 体积火 VDB 方案怎么优化', sender='U_FIXTURE_0002', chat=room_peter, chattype='group')
-        self.drop_msg('src_gong_1', '@大肥鱼 龚晨问桥接软件怎么打包成 skill', sender='U_FIXTURE_0003', chat=room_gong, chattype='group')
-        self.drop_msg('src_rig_1', '@大肥鱼 男主空手疾跑的动画路径是什么', sender='U_FIXTURE_0004', chat=room_rig, chattype='group')
+        self.drop_msg('src_peter_1', '@大肥鱼 @peterle(乐一炜) 体积火 VDB 方案怎么优化', sender='U_FIXTURE_0001', chat=room_peter, chattype='group')
+        self.drop_msg('src_gong_1', '@大肥鱼 龚晨问桥接软件怎么打包成 skill', sender='U_FIXTURE_0002', chat=room_gong, chattype='group')
+        self.drop_msg('src_rig_1', '@大肥鱼 男主空手疾跑的动画路径是什么', sender='U_FIXTURE_0003', chat=room_rig, chattype='group')
         with patch('wecom_cli.cli_call', side_effect=fake_cli), patch.object(t3_dispatch, 'cli_call', side_effect=fake_cli):
             work.reconcile(self.root)
 
@@ -1499,9 +1499,9 @@ class FeiyuT3BridgeTests(unittest.TestCase):
             )
 
         # 2. Clue redaction (full path + credentials exclude mentions too) & 25th-group ranking before cap
-        self.drop_msg('s25_ok', '@大肥鱼 @special_peer(阿特) 讨论暗黑地牢关卡', sender='U_FIXTURE_0005', chat=room_25, chattype='group')
-        self.drop_msg('s25_path', '@大肥鱼 看下 C:\\Users\\alice\\top_secret.txt 里的东西', sender='U_FIXTURE_0005', chat=room_25, chattype='group')
-        self.drop_msg('s25_cred', '@大肥鱼 @leak_user api_key=sk-1234567890abcdefg', sender='U_FIXTURE_0005', chat=room_25, chattype='group')
+        self.drop_msg('s25_ok', '@大肥鱼 @special_peer(阿特) 讨论暗黑地牢关卡', sender='U_FIXTURE_0004', chat=room_25, chattype='group')
+        self.drop_msg('s25_path', '@大肥鱼 看下 C:\\Users\\alice\\top_secret.txt 里的东西', sender='U_FIXTURE_0004', chat=room_25, chattype='group')
+        self.drop_msg('s25_cred', '@大肥鱼 @leak_user api_key=sk-1234567890abcdefg', sender='U_FIXTURE_0004', chat=room_25, chattype='group')
         with patch('wecom_cli.cli_call', side_effect=fake_cli):
             work.reconcile(self.root)
             self.drop_msg('m_find25', '整理下关卡思路，发到阿特那个群')
@@ -1845,7 +1845,7 @@ class FeiyuT3BridgeTests(unittest.TestCase):
         with work.db(self.root, True) as c:
             draft_d = group_relay.create_draft(
                 c, case_id=cid_y, bot_channel='feiyu', owner_chat=CLI_OWNER, owner_sender=CLI_OWNER,
-                target_chat_id='wrk_fixture_group_03xxxxxxxxxx', target_chat_name='AI咨询过渡群',
+                target_chat_id='wrk_fixture_group_01xxxxxxxxxx', target_chat_name='AI咨询过渡群',
                 body='无关的待发群草稿', state='pending_confirm', now=time.time(),
             )
             qid_z, _ = clarifications.open_question(
@@ -2006,7 +2006,7 @@ class FeiyuT3BridgeTests(unittest.TestCase):
         with work.db(self.root, True) as c:
             draft_other = group_relay.create_draft(
                 c, case_id=cid_other, bot_channel='private_bot', owner_chat=CLI_OWNER, owner_sender=CLI_OWNER,
-                target_chat_id='wrk_fixture_group_03xxxxxxxxxx', target_chat_name='AI咨询过渡群',
+                target_chat_id='wrk_fixture_group_01xxxxxxxxxx', target_chat_name='AI咨询过渡群',
                 body='无关待发草稿', state='pending_confirm', now=time.time(),
             )
             qid_other, _ = clarifications.open_question(
@@ -2455,7 +2455,7 @@ class FeiyuT3BridgeTests(unittest.TestCase):
         sends.append(json.loads(args[4]))
         return {'success': True, 'errcode': 0}
 
-    def test_progress_reports_at_30_and_60_minutes_with_no_duplicates(self):
+    def test_progress_reports_on_fibonacci_intervals_with_no_duplicates(self):
         self.drop_msg('progress-timing', '整理落地动画验收要求')
         work.reconcile(self.root)
         cid = work.key('progress-timing')
@@ -2465,7 +2465,8 @@ class FeiyuT3BridgeTests(unittest.TestCase):
         now = self.progress_clock()
         sends = []
 
-        for elapsed, expected in ((29 * 60, 0), (1799, 0), (1800, 1), (3599, 1), (3600, 2)):
+        # Fibonacci gaps (1x, 2x, 3x, 5x...) of 30m (1800s): cumulative 30m (1800s), 90m (5400s), 180m (10800s).
+        for elapsed, expected in ((29 * 60, 0), (1799, 0), (1800, 1), (3600, 1), (5399, 1), (5400, 2)):
             with self.subTest(elapsed=elapsed), patch('time.time', return_value=now + elapsed):
                 for _ in range(2):
                     chat_feedback.promote(self.root)
@@ -2476,15 +2477,16 @@ class FeiyuT3BridgeTests(unittest.TestCase):
         receipts = self.progress_receipts()
         self.assertEqual([(r['phase'], r['state']) for r in receipts],
                          [('progress:1', 'accepted'), ('progress:2', 'accepted')])
-        for payload, minutes in zip(sends, (30, 60)):
+        for payload, minutes in zip(sends, (30, 90)):
             self.assertEqual(payload['chat_id'], CLI_OWNER)
             body = payload['markdown']['content']
             for fragment in (cid[-7:], f'{minutes} 分钟', '轻槽执行中', 'gemini-4-hydrogen',
                              'T3 线程已启动', 'https://app.t3.codes/threads/env/timing'):
                 self.assertIn(fragment, body)
 
-        # After a long gap, send once and measure the next interval from that receipt.
-        for elapsed, expected in ((10860, 3), (12600, 3), (12660, 4)):
+        # After a long gap (e.g. 240m = 14400s, past 3x gap 5400s -> 10800s), send progress:3 once,
+        # then measure the 4th gap (5x * 1800s = 9000s -> 23400s) from that receipt.
+        for elapsed, expected in ((10799, 2), (14400, 3), (23399, 3), (23400, 4)):
             with self.subTest(elapsed=elapsed), patch('time.time', return_value=now + elapsed):
                 chat_feedback.promote(self.root)
                 while chat_feedback.deliver_one(self.root, lambda args: self.progress_cli(sends, args)):
@@ -2768,7 +2770,7 @@ class FeiyuT3BridgeTests(unittest.TestCase):
         import group_relay
         import private_bot_control
 
-        room_id = 'wrk_fixture_group_08xxxxxx'
+        room_id = 'wrk_fixture_group_06xxxxxx'
         fake_sessions = {
             'sessions': [
                 {'chat_id': CLI_OWNER, 'chat_name': '纪光宇', 'chat_type': 'single', 'last_msg_time': '2026-11-22 17:00:00'},
@@ -2901,7 +2903,7 @@ class FeiyuT3BridgeTests(unittest.TestCase):
         import group_relay
         import private_bot_control
 
-        room_id = 'wrk_fixture_group_09xxxx'
+        room_id = 'wrk_fixture_group_07xxxx'
         fake_sessions = {
             'sessions': [
                 {'chat_id': CLI_OWNER, 'chat_name': '纪光宇', 'chat_type': 'single', 'last_msg_time': '2026-11-22 18:00:00'},
@@ -3008,7 +3010,7 @@ class FeiyuT3BridgeTests(unittest.TestCase):
         import private_bot_control
         import task_controls
 
-        room_id = 'wrk_fixture_group_03xxxxxxxxxx'
+        room_id = 'wrk_fixture_group_01xxxxxxxxxx'
         fake_sessions = {
             'sessions': [
                 {'chat_id': CLI_OWNER, 'chat_name': '纪光宇', 'chat_type': 'single', 'last_msg_time': '2026-11-23 13:00:00'},
@@ -3281,7 +3283,7 @@ class FeiyuT3BridgeTests(unittest.TestCase):
     def test_group_style_prompt_long_truncation_and_quote_followup_linking(self):
         import private_bot_control
 
-        room_id = 'wrk_fixture_group_10xxxx'
+        room_id = 'wrk_fixture_group_08xxxx'
         fake_sessions = {
             'sessions': [
                 {'chat_id': CLI_OWNER, 'chat_name': '纪光宇', 'chat_type': 'single', 'last_msg_time': '2026-11-24 11:00:00'},
@@ -3352,11 +3354,11 @@ class FeiyuT3BridgeTests(unittest.TestCase):
         self.assertEqual(rel, [grp_cid])
 
     def test_mention_all_is_strictly_ignored_without_reply_or_push(self):
-        room_id = 'wrk_fixture_group_11xxxxxxx'
+        room_id = 'wrk_fixture_group_09xxxxxxx'
         # 1. Pure @所有人 / @all / @全体成员 and mixed @所有人 + @大肥鱼 announcements MUST be ignored (0 case, 0 push, 0 reply)
-        self.drop_msg('mall_1', '@所有人 今天下午三点开会', sender='U_FIXTURE_0006', chat=room_id, chattype='group')
-        self.drop_msg('mall_2', '@all please check the build', sender='U_FIXTURE_0006', chat=room_id, chattype='group')
-        self.drop_msg('mall_3', '@所有人 以后有资产问题可以直接@大肥鱼 提问', sender='U_FIXTURE_0006', chat=room_id, chattype='group')
+        self.drop_msg('mall_1', '@所有人 今天下午三点开会', sender='U_FIXTURE_0005', chat=room_id, chattype='group')
+        self.drop_msg('mall_2', '@all please check the build', sender='U_FIXTURE_0005', chat=room_id, chattype='group')
+        self.drop_msg('mall_3', '@所有人 以后有资产问题可以直接@大肥鱼 提问', sender='U_FIXTURE_0005', chat=room_id, chattype='group')
         self.drop_msg('mall_4', '@全体成员 本周封版通知，有问题请@大肥鱼', sender=CLI_OWNER, chat=room_id, chattype='group')
         work.reconcile(self.root)
         with work.db(self.root) as c:
@@ -3368,7 +3370,7 @@ class FeiyuT3BridgeTests(unittest.TestCase):
         self.drop_msg(
             'mall_quote_ok',
             '@大肥鱼 这个封版分支名是什么',
-            sender='U_FIXTURE_0006',
+            sender='U_FIXTURE_0005',
             chat=room_id,
             chattype='group',
             quotes=['@所有人 本周封版通知'],
@@ -3379,7 +3381,7 @@ class FeiyuT3BridgeTests(unittest.TestCase):
             self.assertEqual(c.execute("SELECT count(*) FROM chat_receipts WHERE phase='colleague_push'").fetchone()[0], 1)
 
     def test_group_qa_fast_model_concise_prompt_and_push_quote_agent_handle(self):
-        room_id = 'wrk_fixture_group_12xxxx'
+        room_id = 'wrk_fixture_group_10xxxx'
         fake_sessions = {
             'sessions': [
                 {'chat_id': CLI_OWNER, 'chat_name': '纪光宇', 'chat_type': 'single', 'last_msg_time': '2026-12-02 15:00:00'},
@@ -3422,7 +3424,7 @@ class FeiyuT3BridgeTests(unittest.TestCase):
         )
 
         # 2. Colleague asks in group -> creates F-xxxxxx followup
-        self.drop_msg('col_q1', '小刀对峙起停步动作叫什么名字@大肥鱼', sender='U_FIXTURE_0006', chat=room_id, chattype='group')
+        self.drop_msg('col_q1', '小刀对峙起停步动作叫什么名字@大肥鱼', sender='U_FIXTURE_0005', chat=room_id, chattype='group')
         work.reconcile(self.root)
         with work.db(self.root) as c:
             frow = c.execute('SELECT id FROM colleague_followups').fetchone()
@@ -3523,7 +3525,7 @@ class FeiyuT3BridgeTests(unittest.TestCase):
     def test_desktop_publish_group_closes_bridge_state_and_prevents_double_send(self):
         import group_relay
 
-        room_id = 'wrk_fixture_group_03xxxxxxxxxx'
+        room_id = 'wrk_fixture_group_01xxxxxxxxxx'
         room_name = 'AI咨询过渡群'
         sessions = [{'chat_id': room_id, 'chat_type': 'group', 'chat_name': room_name, 'last_msg_time': '2026-12-06 14:30:00'}]
         sent_messages = []
@@ -3541,7 +3543,7 @@ class FeiyuT3BridgeTests(unittest.TestCase):
 
         # Scenario 1: Colleague question -> owner quotes "查一下" -> task parked in awaiting_clarification (open Q-xxxx)
         # -> owner resolves in desktop T3 and writes result.txt -> agent runs publish-group!
-        self.drop_msg('colleague_q_desktop', '@大肥鱼 这个手叠动画了吧', chat=room_id, chattype='group', sender='U_FIXTURE_0007')
+        self.drop_msg('colleague_q_desktop', '@大肥鱼 这个手叠动画了吧', chat=room_id, chattype='group', sender='U_FIXTURE_0006')
         with patch.object(group_relay, 'list_groups', return_value=sessions):
             work.reconcile(self.root)
         with work.db(self.root) as c:
@@ -3586,7 +3588,7 @@ class FeiyuT3BridgeTests(unittest.TestCase):
 
         # 1b. Mismatched explicit chat_id is rejected fail-closed
         wrong_grp = group_relay.publish_case_to_origin_group(
-            self.root, case_id=cid, chat_id='wrk_fixture_group_13xxxx', text=clean_answer, call=fake_cli,
+            self.root, case_id=cid, chat_id='wrk_fixture_group_11xxxx', text=clean_answer, call=fake_cli,
         )
         self.assertFalse(wrong_grp['success'])
         self.assertEqual(len(sent_messages), 0)
