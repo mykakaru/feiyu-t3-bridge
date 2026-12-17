@@ -268,13 +268,9 @@ def _progress_interval(config):
     return PROGRESS_DEFAULT_SECONDS
 
 
-def _progress_fibonacci_multiplier(slot):
-    if slot <= 1:
-        return 1
-    a, b = 1, 2
-    for _ in range(slot - 2):
-        a, b = b, a + b
-    return b
+def _progress_backoff_multiplier(slot):
+    """Return 2^(slot - 1) capped to avoid float overflow on pathological slots."""
+    return 1 << max(0, min(slot - 1, 30))
 
 
 def _progress_jobs_available(c, root):
@@ -447,7 +443,7 @@ def _promote_progress(c, root, now, config):
         if previous and previous['state'] in ('ready', 'waiting', 'sending'):
             continue
         slot = int(previous['phase'].split(':')[1]) + 1 if previous else 1
-        step_interval = interval * _progress_fibonacci_multiplier(slot)
+        step_interval = interval * _progress_backoff_multiplier(slot)
         anchor = (previous['finished'] or created) if previous else created
         if now < anchor + step_interval:
             continue

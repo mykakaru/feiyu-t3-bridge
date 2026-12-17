@@ -2455,7 +2455,7 @@ class FeiyuT3BridgeTests(unittest.TestCase):
         sends.append(json.loads(args[4]))
         return {'success': True, 'errcode': 0}
 
-    def test_progress_reports_on_fibonacci_intervals_with_no_duplicates(self):
+    def test_progress_reports_on_exponential_intervals_with_no_duplicates(self):
         self.drop_msg('progress-timing', '整理落地动画验收要求')
         work.reconcile(self.root)
         cid = work.key('progress-timing')
@@ -2465,7 +2465,7 @@ class FeiyuT3BridgeTests(unittest.TestCase):
         now = self.progress_clock()
         sends = []
 
-        # Fibonacci gaps (1x, 2x, 3x, 5x...) of 30m (1800s): cumulative 30m (1800s), 90m (5400s), 180m (10800s).
+        # Exponential 2^(n-1) gaps (1x, 2x, 4x, 8x...) of 30m (1800s): cumulative 30m (1800s), 90m (5400s), 210m (12600s).
         for elapsed, expected in ((29 * 60, 0), (1799, 0), (1800, 1), (3600, 1), (5399, 1), (5400, 2)):
             with self.subTest(elapsed=elapsed), patch('time.time', return_value=now + elapsed):
                 for _ in range(2):
@@ -2484,9 +2484,9 @@ class FeiyuT3BridgeTests(unittest.TestCase):
                              'T3 线程已启动', 'https://app.t3.codes/threads/env/timing'):
                 self.assertIn(fragment, body)
 
-        # After a long gap (e.g. 240m = 14400s, past 3x gap 5400s -> 10800s), send progress:3 once,
-        # then measure the 4th gap (5x * 1800s = 9000s -> 23400s) from that receipt.
-        for elapsed, expected in ((10799, 2), (14400, 3), (23399, 3), (23400, 4)):
+        # After a long gap (e.g. 240m = 14400s, past 4x gap 5400s -> 12600s), send progress:3 once,
+        # then measure the 4th gap (8x * 1800s = 14400s -> 28800s) from that receipt.
+        for elapsed, expected in ((12599, 2), (14400, 3), (28799, 3), (28800, 4)):
             with self.subTest(elapsed=elapsed), patch('time.time', return_value=now + elapsed):
                 chat_feedback.promote(self.root)
                 while chat_feedback.deliver_one(self.root, lambda args: self.progress_cli(sends, args)):
