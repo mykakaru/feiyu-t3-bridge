@@ -286,18 +286,18 @@ def _derive_latest_activity(item_type, item_status, payload) -> str:
     return '⏳ 思考处理中'
 
 
-def _read_t3_live_run_progress(root, thread_id, run_id) -> dict:
+def _read_t3_live_run_progress(root, thread_id, run_id, *, after_ordinal=None) -> dict:
     if not thread_id or not run_id:
         return {}
     sql = """
         SELECT type, status, payload_json
         FROM orchestration_v2_projection_turn_items
-        WHERE thread_id=? AND run_id=?
+        WHERE thread_id=? AND run_id=? AND (? IS NULL OR ordinal>?)
         ORDER BY ordinal ASC
     """
     try:
         with closing(t3_client._projection(root)) as conn:
-            rows = conn.execute(sql, (thread_id, run_id)).fetchall()
+            rows = conn.execute(sql, (thread_id, run_id, after_ordinal, after_ordinal)).fetchall()
     except (OSError, sqlite3.Error):
         return {}
 
@@ -378,10 +378,10 @@ def _read_t3_live_run_progress(root, thread_id, run_id) -> dict:
     }
 
 
-def read_live_run_progress(root, thread_id, run_id=None) -> dict:
+def read_live_run_progress(root, thread_id, run_id=None, *, after_ordinal=None) -> dict:
     if is_agy_thread(thread_id):
         return antigravity_client.read_live_run_progress(root, thread_id, run_id=run_id)
-    return _read_t3_live_run_progress(root, thread_id, run_id)
+    return _read_t3_live_run_progress(root, thread_id, run_id, after_ordinal=after_ordinal)
 
 
 def extract_latest_reply(thread_id, info) -> str:

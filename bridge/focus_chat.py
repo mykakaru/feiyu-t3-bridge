@@ -180,6 +180,9 @@ def install(c):
     )""")
     existing_cols = {row[1] for row in c.execute('PRAGMA table_info(focus_turns)').fetchall()}
     for col_name, col_def in (
+        ('t3_message_id', 'TEXT'),
+        ('pending_baseline', 'INTEGER NOT NULL DEFAULT 0'),
+        ('pending_notice_sig', 'TEXT'),
         ('stream_id', 'TEXT'),
         ('stream_started_at', 'REAL'),
         ('stream_last_push_at', 'REAL'),
@@ -521,12 +524,12 @@ def format_relative_age(updated_at, *, now=None):
 
 def _status_badge(status, has_pending=False):
     st = str(status or '').lower()
-    if has_pending:
-        return '❓ 待确认'
     if st in _ACTIVE_STATUSES:
         return '⏳ 运行中'
     if st in _TERMINAL_ERROR_STATUSES:
         return '⚠️ 异常'
+    if has_pending:
+        return '❓ 待确认'
     return '✅ 空闲'
 
 
@@ -730,8 +733,10 @@ def _lookup_project_title(root, project_id):
     return ''
 
 
-def read_live_run_progress(root, thread_id, run_id=None):
+def read_live_run_progress(root, thread_id, run_id=None, *, after_ordinal=None):
     """Read-only extraction of live run progress for T3 or Antigravity threads."""
+    if after_ordinal is not None:
+        return engine_router.read_live_run_progress(root, thread_id, run_id, after_ordinal=after_ordinal)
     return engine_router.read_live_run_progress(root, thread_id, run_id)
 
 
@@ -741,15 +746,106 @@ _format_elapsed = engine_router._format_elapsed
 
 def _extract_run_reply(info, target_run):
     messages = info.get('messages') if isinstance(info, dict) and isinstance(info.get('messages'), list) else []
-    if target_run:
-        for m in reversed(messages):
-            if not isinstance(m, dict) or m.get('role') != 'assistant' or m.get('runId') != target_run:
+    for m in reversed(messages):
+        if not isinstance(m, dict) or (target_run and _msg_run_id(m) != target_run):
+            continue
+        if m.get('role') == 'user':
+            break
+        if m.get('role') == 'assistant' and m.get('phase') != 'commentary' and not m.get('streaming'):
+            txt = m.get('text')
+            if isinstance(txt, str) and txt.strip():
+                return txt.strip()
+    return ''
+
+
+def _t3_turn_window(root, tid, run_id, message_id=None):
+    """Use T3's ordered items to separate consecutive prompts within one run."""
+    if engine_router.is_agy_thread(tid) or not (message_id or run_id):
+        return None
+    try:
+        with closing(t3_client._projection(root)) as conn:
+            if message_id:
+                row = conn.execute(
+                    """SELECT run_id FROM orchestration_v2_projection_messages
+                       WHERE thread_id=? AND message_id=? AND role='user'""",
+                    (tid, message_id),
+                ).fetchone()
+                if not row or not row[0]:
+                    return {'ready': False}
+                run_id = row[0]
+            run = conn.execute(
+                'SELECT status FROM orchestration_v2_projection_runs WHERE thread_id=? AND run_id=?',
+                (tid, run_id),
+            ).fetchone()
+            rows = conn.execute(
+                """SELECT ordinal, type, status, payload_json FROM orchestration_v2_projection_turn_items
+                   WHERE thread_id=? AND run_id=? AND type IN
+                   ('user_message','assistant_message','user_input_request','approval_request')
+                   ORDER BY ordinal""",
+                (tid, run_id),
+            ).fetchall()
+    except (OSError, sqlite3.Error):
+        # Never downgrade an ID-bound send to an unscoped reply on a transient read error.
+        return {'ready': False} if message_id else None
+
+    anchor = None
+    reply = ''
+    requests = []
+    for ordinal, kind, state, raw in rows:
+        try:
+            data = json.loads(raw)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        if kind == 'user_message':
+            if message_id and data.get('messageId') != message_id:
+                if anchor is not None:
+                    return {'ready': True, 'run_id': run_id, 'superseded': True}
                 continue
-            txt = m.get('text').strip() if isinstance(m.get('text'), str) else ''
-            if txt:
-                return txt
-    tid = ((info.get('thread') or {}).get('threadId') if isinstance(info, dict) else '') or ''
-    return (engine_router.extract_latest_reply(tid, info) or '').strip()
+            anchor = ordinal
+            reply = ''
+            requests = []
+        elif anchor is not None:
+            if kind == 'assistant_message':
+                if (state == 'completed' and not data.get('streaming')
+                        and data.get('phase') != 'commentary' and data.get('text')):
+                    reply = str(data['text']).strip()
+            elif state in ('waiting', 'pending'):
+                requests.append(data)
+    if anchor is None:
+        return {'ready': False} if message_id else None
+    return dict(ready=True, run_id=run_id, status=run[0] if run else None,
+                ordinal=anchor, reply=reply, requests=requests)
+
+
+def _notify_pending(root, turn, title, requests, count, fallback=''):
+    """A question is a non-terminal notification, even when T3 is still running."""
+    questions = []
+    for request in requests:
+        for q in request.get('questions') or []:
+            if isinstance(q, dict) and q.get('question'):
+                choices = [str(o['label']) for o in q.get('options') or [] if isinstance(o, dict) and o.get('label')]
+                questions.append(str(q['question']) + ('（' + ' / '.join(choices) + '）' if choices else ''))
+    ids = [r.get('requestId') or r.get('id') for r in requests]
+    sig = hashlib.sha256(json.dumps(ids or count).encode()).hexdigest()[:16]
+    if sig == turn['pending_notice_sig']:
+        return
+    detail = '\n'.join(questions) or fallback or '请在 T3 查看并处理本轮待确认请求。'
+    body = f'❓ **「{title}」等待你的回复/确认：**\n\n{detail}'
+    if _is_ok_res(send_markdown_chunked(root, turn['owner_chat'], body)):
+        with business.db(root, True) as c:
+            c.execute('UPDATE focus_turns SET pending_notice_sig=? WHERE id=?', (sig, turn['id']))
+
+
+def _finish_merged_turn(root, turn, now):
+    # Only the latest prompt owns the shared run's final answer.
+    if turn['stream_id'] and not turn['stream_closed'] and turn['msgid']:
+        _send_stream_with_retry(root, turn['msgid'], turn['stream_id'],
+                                '已收到后续消息，本轮进度和答复合并到最新一条。', finish=True)
+    with business.db(root, True) as c:
+        c.execute("UPDATE focus_turns SET state='merged', stream_closed=1, finished_at=? WHERE id=?",
+                  (now, turn['id']))
 
 
 def _derive_thread_title(prompt):
@@ -1074,19 +1170,26 @@ def _handle_switch_command(root, cmd):
     active_run = th.get('activeRunId')
     pending_req = int(th.get('pendingRequestCount') or 0)
     is_active = status in _ACTIVE_STATUSES or bool(active_run)
+    window = _t3_turn_window(root, tid, active_run or latest_run)
+    if window:
+        pending_req = len(window['requests'])
     now = time.time()
 
     with business.db(root, True) as c:
         _upsert_focus_session(c, owner_chat, channel, tid, title, project_title, latest_run, now)
-        if is_active:
+        if is_active and not c.execute(
+            """SELECT 1 FROM focus_turns WHERE owner_chat=? AND bot_channel=? AND thread_id=?
+               AND state='waiting' AND target_run_id=?""",
+            (owner_chat, channel, tid, active_run or latest_run),
+        ).fetchone():
             sub_run = active_run or latest_run or ''
             sub_msgid = f'sub:{tid}:{sub_run}'
             c.execute(
                 """INSERT OR IGNORE INTO focus_turns(
                        owner_chat, bot_channel, thread_id, thread_title, msgid, prompt,
-                       kind, state, prev_run_id, prev_run_count, target_run_id, created_at, sent_at
-                   ) VALUES(?, ?, ?, ?, ?, '', 'subscribe', 'waiting', NULL, 0, ?, ?, ?)""",
-                (owner_chat, channel, tid, title, sub_msgid, sub_run or None, now, now),
+                       kind, state, prev_run_id, prev_run_count, target_run_id, created_at, sent_at, pending_baseline
+                   ) VALUES(?, ?, ?, ?, ?, '', 'subscribe', 'waiting', NULL, 0, ?, ?, ?, ?)""",
+                (owner_chat, channel, tid, title, sub_msgid, sub_run or None, now, now, pending_req),
             )
 
     badge = _status_badge(status, pending_req > 0)
@@ -1107,6 +1210,7 @@ def _handle_switch_command(root, cmd):
     ]
     if is_active:
         lines.append('\n⏳ 该对话正在运行中，完成后会自动把回复推送给你。')
+        lines.append(_live_status_text(root, tid, active_run or latest_run, title, window))
     elif pending_req > 0:
         lines.append('\n❓ 该对话当前有待确认请求，可直接回复内容或前往 T3 确认。')
     send_markdown_chunked(root, owner_chat, '\n'.join(lines))
@@ -1162,6 +1266,11 @@ def _handle_log_command(root, cmd):
     return f'log:{tid}:{cnt}:{"full" if full else "compact"}'
 
 
+def _live_status_text(root, tid, run_id, title, window):
+    progress = read_live_run_progress(root, tid, run_id, after_ordinal=(window or {}).get('ordinal'))
+    return format_live_progress(title, None, progress)[0].partition('\n')[2]
+
+
 def _handle_who_command(root, cmd):
     owner_chat = cmd['owner_chat']
     with business.db(root) as c:
@@ -1186,11 +1295,18 @@ def _handle_who_command(root, cmd):
     proj = sess['project_title'] or ''
     eng_label = 'Antigravity 桌面端' if engine_router.is_agy_thread(tid) else 'T3 Code'
     badge = '未知'
+    live_text = ''
     try:
         info = engine_router.show_thread(root, tid, messages=1, timeout=15)
         th = info.get('thread') or {}
         title = (th.get('title') or title).strip()
-        badge = _status_badge(th.get('status'), int(th.get('pendingRequestCount') or 0) > 0)
+        active = th.get('activeRunId')
+        latest = active or th.get('latestRunId')
+        window = _t3_turn_window(root, tid, latest)
+        pending = bool(window['requests']) if window else int(th.get('pendingRequestCount') or 0) > 0
+        badge = _status_badge(th.get('status'), pending)
+        if active:
+            live_text = _live_status_text(root, tid, active, title, window)
         if not proj:
             proj = th.get('projectTitle') or _lookup_project_title(root, th.get('projectId'))
     except Exception:
@@ -1200,6 +1316,8 @@ def _handle_who_command(root, cmd):
         f'引擎：{eng_label} · 状态：{badge}' + (f' · 项目：{proj}' if proj else ''),
         f'会话 ID：`{tid}`',
     ]
+    if live_text:
+        lines.append(live_text)
     send_markdown_chunked(root, owner_chat, '\n'.join(lines))
     return f'who:{tid}'
 
@@ -1856,14 +1974,18 @@ def _process_queued_turn(root, turn):
             return
 
         now = time.time()
-        new_run_id = sent.get('run_id') if sent.get('run_id') and sent.get('run_id') != prev_run_id else None
+        new_run_id = sent.get('run_id')
+        if new_run_id == prev_run_id and sent.get('status') != 'steered':
+            new_run_id = None
+        pending_baseline = int(th.get('pendingRequestCount') or 0)
         with business.db(root, True) as c:
             c.execute(
                 """UPDATE focus_turns
                    SET state='waiting', thread_title=?, prev_run_id=?, prev_run_count=?,
-                       target_run_id=?, sent_at=?, last_progress_at=?
+                       target_run_id=?, sent_at=?, last_progress_at=?, t3_message_id=?, pending_baseline=?
                    WHERE id=?""",
-                (title, prev_run_id, prev_run_count, new_run_id, now, now, turn_id),
+                (title, prev_run_id, prev_run_count, new_run_id, now, now,
+                 sent.get('message_id'), pending_baseline, turn_id),
             )
         _open_turn_stream(
             root,
@@ -2034,13 +2156,45 @@ def _poll_waiting_turn(root, turn):
     sent_ts = float(turn['sent_at'] or turn['created_at'])
     elapsed = now - sent_ts
 
-    # 1. Stale-run guard for follow-up sends
-    if (
-        turn['kind'] == 'send'
-        and latest_run == turn['prev_run_id']
-        and run_count <= int(turn['prev_run_count'] or 0)
-        and not active_run
-    ):
+    # The dispatch message ID is authoritative, including a steer into the same run.
+    target_run = turn['target_run_id']
+    advanced = latest_run != turn['prev_run_id'] or run_count > int(turn['prev_run_count'] or 0)
+    if not target_run and (advanced or turn['kind'] != 'send'):
+        target_run = latest_run
+    window = _t3_turn_window(root, tid, target_run, turn['t3_message_id'])
+    if window and window.get('superseded'):
+        _finish_merged_turn(root, turn, now)
+        return
+    if window:
+        target_run = window.get('run_id')
+    if target_run and target_run != turn['target_run_id']:
+        with business.db(root, True) as c:
+            c.execute('UPDATE focus_turns SET target_run_id=? WHERE id=?', (target_run, turn_id))
+    if target_run and (not turn['t3_message_id'] or not window):
+        # A subscription or legacy send has no per-message anchor. Hand off only
+        # to a newer confirmed send for this owner, channel, thread and run.
+        with business.db(root) as c:
+            newer = c.execute(
+                """SELECT 1 FROM focus_turns WHERE owner_chat=? AND bot_channel=? AND thread_id=?
+                   AND target_run_id=? AND id>? AND kind='send' AND state IN ('waiting','delivered')""",
+                (owner_chat, turn['bot_channel'], tid, target_run, turn_id),
+            ).fetchone()
+        if newer:
+            _finish_merged_turn(root, turn, now)
+            return
+    if target_run and latest_run != target_run and not (window and window.get('status')):
+        # The CLI can lag a dispatch. Leave the binding in the DB for the next poll.
+        target_run = None
+    if target_run and latest_run != target_run:
+        # A later run may have started during the settle interval. Never borrow its state.
+        status = str(window['status']).lower()
+        latest_run = target_run
+        active_run = target_run if status in _ACTIVE_STATUSES else None
+        bg_tasks, blocked, pending_req = 0, False, 0
+        info = {'thread': {}}
+        th = {}
+
+    if turn['kind'] == 'send' and not target_run and not active_run:
         if elapsed < STALE_RUN_TIMEOUT_SECONDS:
             return
         _deliver_turn_result(
@@ -2055,36 +2209,20 @@ def _poll_waiting_turn(root, turn):
             )
         return
 
-    target_run = turn['target_run_id'] or latest_run
-
-    # 2. Pending user request / confirmation
-    if pending_req > 0 and status not in ('completed', *_TERMINAL_ERROR_STATUSES):
-        reply = _extract_run_reply(info, target_run)
-        body = f'❓ **「{title}」等待你的回复/确认：**\n\n{reply or "(请在 T3 查看待确认请求，或直接回复内容)"}'
-        if not _deliver_turn_result(root, turn, body):
-            return
+    new_or_tracked = bool(target_run) or (turn['kind'] != 'send' and not turn['target_run_id'] and not window)
+    reply = window.get('reply', '') if window else _extract_run_reply(info, target_run)
+    # A thread-wide count includes outstanding questions from completed runs.
+    requests = window.get('requests', []) if window else []
+    fresh_request = bool(requests) if window else pending_req > turn['pending_baseline']
+    if new_or_tracked and fresh_request and status not in ('completed', 'idle', *_TERMINAL_ERROR_STATUSES):
+        fallback = reply if not window and reply.endswith(('?', '？')) else ''
+        _notify_pending(root, turn, title, requests, pending_req, fallback)
+    elif turn['pending_notice_sig'] and not fresh_request:
         with business.db(root, True) as c:
-            c.execute(
-                "UPDATE focus_turns SET state='delivered', reply_text=?, finished_at=? WHERE id=?",
-                (reply, now, turn_id),
-            )
-            if latest_run:
-                c.execute(
-                    "UPDATE focus_sessions SET last_seen_run_id=?, updated_at=? WHERE owner_chat=? AND bot_channel='private_bot' AND thread_id=?",
-                    (latest_run, now, owner_chat, tid),
-                )
-        return
-
-    new_or_tracked = (
-        turn['kind'] in ('start', 'subscribe')
-        or latest_run != turn['prev_run_id']
-        or run_count > int(turn['prev_run_count'] or 0)
-        or bool(turn['target_run_id'] and latest_run == turn['target_run_id'])
-    )
+            c.execute('UPDATE focus_turns SET pending_notice_sig=NULL WHERE id=?', (turn_id,))
 
     # 3. Terminal error / interrupted / cancelled
     if status in _TERMINAL_ERROR_STATUSES and new_or_tracked:
-        reply = _extract_run_reply(info, target_run)
         detail = info.get('error') or th.get('lastError') or reply or '无更多详情'
         if not _deliver_turn_result(root, turn, f'⚠️ **「{title}」已停止（{status}）**\n\n{detail}'):
             return
@@ -2101,7 +2239,6 @@ def _poll_waiting_turn(root, turn):
 
     # 5. Completed / idle with 2.0s settle debounce
     if status in ('completed', 'idle') and not active_run and bg_tasks <= 0 and not blocked and new_or_tracked:
-        reply = _extract_run_reply(info, target_run)
         sig = json.dumps(
             {
                 'run': latest_run,
@@ -2161,13 +2298,9 @@ def _poll_waiting_turn(root, turn):
             return
 
         if (now - float(turn['stream_last_push_at'] or 0.0)) >= STREAM_MIN_INTERVAL_SECONDS:
-            active_rid = active_run or (latest_run if new_or_tracked else None) or turn['target_run_id']
-            progress = (
-                read_live_run_progress(root, tid, active_rid)
-                if (active_rid and (new_or_tracked or not engine_router.is_agy_thread(tid)))
-                or (engine_router.is_agy_thread(tid) and new_or_tracked)
-                else {}
-            )
+            progress = read_live_run_progress(
+                root, tid, target_run, after_ordinal=(window or {}).get('ordinal'),
+            ) if new_or_tracked else {'latest_activity': '等待本条消息进入执行'}
             prog_text, prog_sig = format_live_progress(title, elapsed, progress)
             if prog_sig != turn['stream_last_sig']:
                 sres = _send_stream_once(
@@ -2188,7 +2321,10 @@ def _poll_waiting_turn(root, turn):
 
     last_prog = float(turn['last_progress_at'] or sent_ts)
     if (now - last_prog) >= PROGRESS_HEARTBEAT_SECONDS:
-        send_markdown_chunked(root, owner_chat, f'⏳ 「{title}」仍在处理中...')
+        progress = read_live_run_progress(
+            root, tid, target_run, after_ordinal=(window or {}).get('ordinal'),
+        ) if new_or_tracked else {'latest_activity': '等待本条消息进入执行'}
+        send_markdown_chunked(root, owner_chat, format_live_progress(title, elapsed, progress)[0])
         with business.db(root, True) as c:
             c.execute('UPDATE focus_turns SET last_progress_at=? WHERE id=?', (now, turn_id))
 

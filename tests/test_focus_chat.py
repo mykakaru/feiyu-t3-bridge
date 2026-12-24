@@ -13,6 +13,7 @@ _BRIDGE_DIR = str(_Path(__file__).resolve().parent.parent / 'bridge')
 if _BRIDGE_DIR not in _sys.path:
     _sys.path.insert(0, _BRIDGE_DIR)
 
+from contextlib import closing
 import json
 from pathlib import Path
 import sqlite3
@@ -736,10 +737,18 @@ class FocusChatFlowTests(unittest.TestCase):
             show_state['thread'].update({'status': 'running', 'latestRunId': 'run-2', 'activeRunId': 'run-2', 'runCount': 2, 'pendingRequestCount': 1})
             show_state['messages'].append({'role': 'assistant', 'runId': 'run-2', 'text': '是否允许写入配置？'})
             self.sent_cards.clear()
-            self.assertFalse(focus_chat.process_once(self.root))
+            self.assertTrue(focus_chat.process_once(self.root))
+            self.assertTrue(focus_chat.process_once(self.root))
             self.assertEqual(len(self.sent_cards), 1)
             self.assertIn('等待你的回复/确认', self.sent_cards[0][1])
             self.assertIn('是否允许写入配置', self.sent_cards[0][1])
+            show_state['thread'].update(status='completed', activeRunId=None)
+            show_state['messages'].append({'role': 'assistant', 'runId': 'run-2', 'text': '已完成核对'})
+            self.assertTrue(focus_chat.process_once(self.root))
+            fake_clock[0] += 3
+            self.assertFalse(focus_chat.process_once(self.root))
+            self.assertEqual(len(self.sent_cards), 2)
+            self.assertIn('已完成核对', self.sent_cards[-1][1])
 
     def test_dedupe_turn_messages_and_extract_run_reply(self):
         messages = [
@@ -764,6 +773,11 @@ class FocusChatFlowTests(unittest.TestCase):
         )
         info = {'thread': {'latestRunId': 'r1'}, 'messages': messages}
         self.assertEqual(focus_chat._extract_run_reply(info, 'r1'), '已定位根因：配置缺失。')
+        self.assertEqual(focus_chat._extract_run_reply(info, 'r2'), '')
+        self.assertEqual(focus_chat._extract_run_reply(info, 'r3'), '')
+        messages.extend([{'role': 'user', 'runId': 'r1', 'text': '继续'},
+                         {'role': 'assistant', 'runId': 'r1', 'text': '旧进度', 'phase': 'commentary'}])
+        self.assertEqual(focus_chat._extract_run_reply(info, 'r1'), '')
 
     def test_compact_history_text_cleans_bloat(self):
         raw = (
@@ -1480,6 +1494,98 @@ class FocusChatStreamProgressTests(unittest.TestCase):
         huge_text, _ = focus_chat.format_live_progress('排查登录超时', 5.0, huge_prog)
         self.assertLessEqual(len(huge_text), 3000)
 
+    def test_same_run_steer_keeps_latest_stream_and_scopes_progress_and_requests(self):
+        tid, rid = 'tid-running-001', 'run-r1'
+        clock = [1200.0]
+        info = {'thread': dict(threadId=tid, title='排查', status='running', latestRunId=rid,
+                               activeRunId=rid, runCount=1, pendingRequestCount=2),
+                'messages': [{'role': 'assistant', 'runId': rid, 'text': '过时的回复'}]}
+        with closing(sqlite3.connect(self.statev2)) as conn:
+            conn.execute('CREATE TABLE orchestration_v2_projection_messages '
+                         '(thread_id TEXT, run_id TEXT, message_id TEXT, role TEXT)')
+            for mid in ('p1', 'p2'):
+                conn.execute("INSERT INTO orchestration_v2_projection_messages VALUES(?,?,?,'user')",
+                             (tid, rid, mid))
+            conn.commit()
+        with business_queue.db(self.root, True) as c:
+            focus_chat.install(c)
+            focus_chat._upsert_focus_session(c, self.owner, 'private_bot', tid, '排查', 'Example', rid, 1190.0)
+
+        def queue(mid):
+            with business_queue.db(self.root, True) as c:
+                item = _make_item(self.owner, mid, '继续')
+                business_queue.insert_source(c, item)
+                business_queue.ingest_new(c, self.root, _make_row(self.owner, mid, '继续'), item, clock[0])
+
+        def add(i, kind, state='completed', **payload):
+            self._insert_turn_item(str(i), tid, rid, i, kind, state, payload)
+
+        def tick(seconds=3.1):
+            clock[0] += seconds
+            return focus_chat.process_once(self.root)
+
+        with (
+            mock.patch.object(t3_client, '_projection', side_effect=self._mock_projection),
+            mock.patch.object(t3_client, 'show_thread', return_value=info),
+            mock.patch.object(t3_client, 'send_message', side_effect=[
+                dict(exit_code=0, run_id=rid, message_id=m, status='steered') for m in ('p1', 'p2')]),
+            mock.patch.object(private_bot_control, 'send_markdown', side_effect=self._mock_send_markdown),
+            mock.patch.object(private_bot_control, 'send_stream', side_effect=self._mock_send_stream),
+            mock.patch.object(focus_chat.time, 'time', side_effect=lambda: clock[0]),
+        ):
+            add(1, 'user_message', messageId='p1')
+            add(2, 'assistant_message', text='旧进度', phase='commentary')
+            add(3, 'user_input_request', 'waiting', requestId='old', questions=[dict(question='旧问题')])
+            queue('w1')
+            self.assertTrue(tick())
+            self.assertIn('旧问题', self.sent_cards[-1][1])
+            self.sent_cards.clear()
+            queue('w2')
+            self.assertTrue(tick())
+            self.assertTrue(tick())
+            self.assertNotIn('旧进度', self.stream_calls[-1]['content'])
+            add(4, 'user_message', messageId='p2')
+            self.assertTrue(tick())
+            self.assertFalse(self.sent_cards)
+            self.assertNotIn('旧进度', self.stream_calls[-1]['content'])
+            add(5, 'assistant_message', text='正在查新消息', phase='commentary')
+            self.assertTrue(tick())
+            self.assertIn('正在查新消息', self.stream_calls[-1]['content'])
+            self.assertFalse(self.stream_calls[-1]['finish'])
+            focus_chat._handle_exit_command(self.root, dict(owner_chat=self.owner))
+            with mock.patch.object(focus_chat, '_resolve_switch_target', return_value=(tid, '排查', 'Example', None)):
+                focus_chat._handle_switch_command(
+                    self.root, dict(owner_chat=self.owner, bot_channel='private_bot', arg='1'))
+            self.assertIn('正在查新消息', self.sent_cards[-1][1])
+            with business_queue.db(self.root) as c:
+                self.assertEqual(c.execute("SELECT count(*) FROM focus_turns WHERE state='waiting'").fetchone()[0], 1)
+            focus_chat._handle_who_command(self.root, {'owner_chat': self.owner})
+            self.assertIn('运行中', self.sent_cards[-1][1])
+            self.assertIn('正在查新消息', self.sent_cards[-1][1])
+            self.sent_cards.clear()
+            add(6, 'user_input_request', 'waiting', requestId='new',
+                questions=[dict(question='新问题', options=[dict(label='选项甲')])])
+            self.assertTrue(tick())
+            self.assertTrue(tick())
+            self.assertEqual(len(self.sent_cards), 1)
+            self.assertIn('新问题（选项甲）', self.sent_cards[0][1])
+            self.assertNotIn('旧问题', self.sent_cards[0][1])
+            add(7, 'assistant_message', text='最终结论', phase='final_answer')
+            info['thread'].update(status='completed', activeRunId=None)
+            with mock.patch.object(t3_client, '_projection', side_effect=sqlite3.OperationalError('busy')):
+                self.assertTrue(tick())
+                self.assertTrue(tick())
+                self.assertFalse(self.stream_calls[-1]['finish'])
+            self.assertTrue(tick())
+            self.assertFalse(tick())
+            ends = [(s['msgid'], s['content']) for s in self.stream_calls if s['finish']]
+            self.assertEqual([m for m, _ in ends], ['w1', 'w2'])
+            self.assertIn('合并', ends[0][1])
+            self.assertIn('最终结论', ends[1][1])
+            with business_queue.db(self.root) as c:
+                rows = c.execute('SELECT state, reply_text FROM focus_turns ORDER BY id').fetchall()
+                self.assertEqual([tuple(r) for r in rows], [('merged', None), ('delivered', '最终结论')])
+
     def test_happy_path_single_bubble_streaming(self):
         threads_state = {
             'tid-running-001': {
@@ -1491,7 +1597,7 @@ class FocusChatStreamProgressTests(unittest.TestCase):
                     'latestRunId': 'run-r1',
                     'activeRunId': None,
                     'runCount': 1,
-                    'pendingRequestCount': 0,
+                    'pendingRequestCount': 2,
                     'pendingBackgroundTasks': [],
                     'blockedOnThreadWait': False,
                 },
