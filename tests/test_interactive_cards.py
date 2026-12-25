@@ -42,8 +42,8 @@ class CardTests(unittest.TestCase):
             self.cid = business.make_case(c,self.item,'t3',bot_channel='private_bot')
         self.case = dict(id=self.cid,chat=self.owner,body='',bot_channel='private_bot',category='work',mode='t3',expected=0,anchor=self.item['msgid'])
 
-    def click(self, key, channel='private_bot', **values):
-        card = self.sent[-1]
+    def click(self, key, channel='private_bot', *, card=None, **values):
+        card = card or self.sent[-1]
         ev = dict(sender=self.owner,chatid=self.owner,bot_channel=channel,task_id=card['task_id'],event_key=key,
                   selected_map={k:[v] for k,v in values.items()})
         return cards.consume(self.root, ev)
@@ -65,7 +65,7 @@ class CardTests(unittest.TestCase):
 
     def test_long_options_use_vertical_vote_card_and_custom_reply_flow(self):
         opts = [
-            '尺度与质感达标，可定稿/推下一步',
+            '选择保留原来的文件，并完整核对每段过渡和最后几帧。' * 5,
             '尺度OK，局部质感或图标再微调',
             '按我的具体意见重改',
         ]
@@ -77,6 +77,8 @@ class CardTests(unittest.TestCase):
         wire = self.sent[-1]
         self.assertEqual(wire['card_type'], 'vote_interaction')
         self.assertNotIn('button_list', wire)
+        self.assertEqual(wire['checkbox']['mode'], 0)
+        self.assertTrue(all(o['is_checked'] is False for o in wire['checkbox']['option_list']))
         self.assertIn('desc', wire['main_title'])
         texts = [o['text'] for o in wire['checkbox']['option_list']]
         self.assertEqual(texts[:3], [f'[A] {opts[0]}', f'[B] {opts[1]}', f'[C] {opts[2]}'])
@@ -169,17 +171,57 @@ class CardTests(unittest.TestCase):
         self.sent.append(wire)
         self.assertFalse(self.click('later'))
 
-    def test_clarify_multiple_and_text_supersede(self):
-        questions=[{'question':'画面','options':['远','近']},{'question':'速度','options':['快','慢']}]
-        with business.db(self.root,True) as c:
-            clarifications.open_question(c,self.cid,thread_id=None,chat=self.owner,sender=self.owner,origin='pregate',
-                                        reason='选择',questions=questions,bot_channel='private_bot')
-            qid=c.execute('SELECT qid FROM clarifications').fetchone()[0]
-        cards.after_receipt(self.root,self.case,'clarify:'+qid,'正文','private_bot',self.owner)
-        self.assertTrue(self.click('submit',q0='1',q1='0'))
-        self.assertFalse(self.click('submit',q0='1',q1='0'))
+    def test_clarify_multiple_vote_cards_accept_out_of_order_once_all_are_answered(self):
+        long_option = '继续沿用目前的镜头位置，检查人物从进入到离开画面的完整过程。' * 5
+        questions = [
+            {'question': '画面', 'options': ['拉远', long_option]},
+            {'question': '速度', 'options': ['快', '慢']},
+            {'question': '声音', 'options': ['保留', '关闭']},
+        ]
+        with business.db(self.root, True) as c:
+            clarifications.open_question(c, self.cid, thread_id=None, chat=self.owner, sender=self.owner,
+                                         origin='pregate', reason='选择', questions=questions, bot_channel='private_bot')
+            qid = c.execute('SELECT qid FROM clarifications').fetchone()[0]
+        cards.after_receipt(self.root, self.case, 'clarify:' + qid, '正文', 'private_bot', self.owner)
+        self.assertEqual(len(self.sent), 3)
+        for i, card in enumerate(self.sent):
+            with self.subTest(question=i):
+                self.assertEqual(card['card_type'], 'vote_interaction')
+                self.assertNotIn('select_list', card)
+                self.assertIn(f'{i + 1}/3', card['main_title']['title'])
+                self.assertEqual(card['checkbox']['question_key'], f'q{i}')
+                self.assertEqual(
+                    [option['text'] for option in card['checkbox']['option_list']],
+                    questions[i]['options'],
+                )
+        first, second, third = self.sent
+        self.assertFalse(self.click('submit', channel='feiyu', card=third, q2='1'))
+        self.assertTrue(self.click('submit', card=third, q2='1'))
+        self.assertTrue(self.click('submit', card=first, q0='1'))
+        self.assertFalse(self.click('submit', card=third, q2='1'))
         with business.db(self.root) as c:
-            self.assertEqual(c.execute('SELECT answer_text FROM clarifications').fetchone()[0],'近\n快')
+            self.assertEqual(c.execute('SELECT state FROM clarifications').fetchone()[0], 'open')
+            self.assertIsNone(c.execute("SELECT 1 FROM chat_receipts WHERE phase LIKE 'clarify_ack:%'").fetchone())
+        self.assertTrue(self.click('submit', card=second, q1='0'))
+        self.assertFalse(self.click('submit', card=second, q1='1'))
+        with business.db(self.root) as c:
+            question = c.execute('SELECT state, answer_text FROM clarifications').fetchone()
+            self.assertEqual((question['state'], question['answer_text']), ('answered', f'{long_option}\n快\n关闭'))
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM chat_receipts WHERE phase LIKE 'clarify_ack:%'").fetchone()[0], 1)
+
+    def test_existing_clarify_dropdown_card_still_accepts_answer(self):
+        questions = [{'question': '画面', 'options': ['远', '近']}, {'question': '速度', 'options': ['快', '慢']}]
+        with business.db(self.root, True) as c:
+            clarifications.open_question(c, self.cid, thread_id=None, chat=self.owner, sender=self.owner,
+                                         origin='pregate', reason='选择', questions=questions, bot_channel='private_bot')
+            qid = c.execute('SELECT qid FROM clarifications').fetchone()[0]
+        legacy = cards.select(qid, [('q0', '画面', [('0', '远'), ('1', '近')]),
+                                    ('q1', '速度', [('0', '快'), ('1', '慢')])])
+        cards.offer(self.root, 'clarify', 'private_bot', self.owner, qid, legacy, {'questions': questions})
+        self.assertTrue(self.click('submit', q0='1', q1='0'))
+        self.assertFalse(self.click('submit', q0='1', q1='0'))
+        with business.db(self.root) as c:
+            self.assertEqual(c.execute('SELECT answer_text FROM clarifications').fetchone()[0], '近\n快')
 
     def test_draft_binds_body_before_send_and_cancel(self):
         for key in ('send','cancel'):

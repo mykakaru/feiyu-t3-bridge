@@ -58,14 +58,17 @@ def select(title, questions, *, vote=False, desc='', submit_text='确认'):
         main_title['desc'] = desc[:44]
     card = dict(card_type='vote_interaction' if vote else 'multiple_interaction',
                 main_title=main_title, submit_button={'text': submit_text[:10], 'key': 'submit'})
-    selectors = []
-    for key, label, choices in questions:
-        opts = [dict(id=k, text=v[:64]) for k, v in choices]
-        selectors.append(dict(question_key=key, title=label[:30], selected_id=opts[0]['id'], option_list=opts))
     if vote:
-        sel = selectors[0]
-        card['checkbox'] = dict(question_key=sel['question_key'], mode=0, option_list=sel['option_list'])
+        key, _, choices = questions[0]
+        card['checkbox'] = dict(
+            question_key=key, mode=0,
+            option_list=[dict(id=k, text=v, is_checked=False) for k, v in choices],
+        )
     else:
+        selectors = []
+        for key, label, choices in questions:
+            opts = [dict(id=k, text=v[:64]) for k, v in choices]
+            selectors.append(dict(question_key=key, title=label[:30], selected_id=opts[0]['id'], option_list=opts))
         card['select_list'] = selectors
     return card
 
@@ -132,6 +135,10 @@ def offer(root, kind, channel, owner, ref, card, data=None):
             install(c)
             if kind == 'agent_ask' and c.execute("SELECT 1 FROM agent_relay_forwards WHERE ask_id=?", (data['ask_row_id'],)).fetchone():
                 return {'success': False, 'errcode': -7, 'errmsg': 'already_answered'}
+            if kind == 'clarify' and not c.execute(
+                "SELECT 1 FROM clarifications WHERE qid=? AND state='open'", (ref,),
+            ).fetchone():
+                return {'success': False, 'errcode': -7, 'errmsg': 'question_closed'}
             if kind in ('agent_ask', 'clarify'):
                 clear_pending_custom_reply(c, channel, target, target_ref=ref)
             wire = register(c, kind, channel, target, ref, card, dict(data or {}, source_chat=owner))
@@ -157,39 +164,52 @@ def offer_ask(root, channel, owner, ask, options):
     has_long = any(len(label) > 26 for _, label in choices)
     choices.append((CUSTOM_OPTION_KEY, CUSTOM_OPTION_LABEL))
     title = f"{ask['session_code']} · {ask.get('title') or '请选择'}"
-    desc = '长选项全文见上方消息；选自定义或引用上文可直说' if has_long else '点选提交；选「自定义回复」或引用上文可自由直说'
+    desc = '选项全文也可在上方查看，选自定义可自由回复' if has_long else '点选后提交，也可选自定义回复'
     card = select(title, [('choice', '选择', choices)], vote=True, desc=desc, submit_text='确认提交')
     return offer(root, 'agent_ask', channel, owner, ask['thread_id'], card,
                  dict(thread_id=ask['thread_id'], session_code=ask['session_code'], options=options, ask_row_id=ask['id']))
 
 
+def _offer_clarify_cards(root, cid, ref, channel, target):
+    with business.db(root) as c:
+        row = c.execute(
+            "SELECT questions_json FROM clarifications WHERE qid=? AND case_id=? AND state='open'",
+            (ref, cid),
+        ).fetchone()
+    if not row:
+        return
+    questions = json.loads(row[0])
+    if not 1 <= len(questions) <= 3:
+        return
+    single = len(questions) == 1
+    cards = []
+    for i, question in enumerate(questions):
+        options = question.get('options') if isinstance(question, dict) else None
+        if not isinstance(options, list) or not 2 <= len(options) <= (20 if single else 10):
+            return
+        label = str(question.get('question') or question.get('text') or '').strip()
+        choices = [(str(idx), str(option)) for idx, option in enumerate(options)]
+        if single and len(choices) < 20:
+            choices.append((CUSTOM_OPTION_KEY, CUSTOM_OPTION_LABEL))
+        title = ref if single else f'{ref} · {i + 1}/{len(questions)}'
+        if label and label != ref:
+            title += f' · {label}'
+        desc = '也可引用上方消息自由回复' if single else '各题点选提交，答齐后一起回传'
+        cards.append(select(title, [(f'q{i}', label, choices)], vote=True, desc=desc, submit_text='确认提交'))
+
+    for card in cards:
+        result = offer(root, 'clarify', channel, target, ref, card, {'questions': questions})
+        if result.get('success') is False:
+            return result
+    return result
+
+
 def after_receipt(root, case, phase, text, channel, target):
     cid = case['id']
+    if phase.startswith('clarify:'):
+        return _offer_clarify_cards(root, cid, phase.split(':', 1)[1], channel, target)
     with business.db(root) as c:
-        if phase.startswith('clarify:'):
-            ref = phase.split(':', 1)[1]
-            row = c.execute("SELECT questions_json FROM clarifications WHERE qid=? AND case_id=? AND state='open'", (ref,cid)).fetchone()
-            if not row:
-                return
-            raw = json.loads(row[0])
-            if not 1 <= len(raw) <= 3:
-                return
-            qs = []
-            for i, q in enumerate(raw):
-                opts = q.get('options') if isinstance(q, dict) else None
-                if not isinstance(opts, list) or not 2 <= len(opts) <= (20 if len(raw) == 1 else 10):
-                    return
-                q_label = str(q.get('question') or q.get('text') or ref).strip() or ref
-                choices = [(str(idx), str(v)) for idx, v in enumerate(opts)]
-                if len(raw) == 1 and len(choices) < 20:
-                    choices.append((CUSTOM_OPTION_KEY, CUSTOM_OPTION_LABEL))
-                qs.append((f'q{i}', q_label, choices))
-            single = len(qs) == 1
-            card_title = f"{ref} · {qs[0][1]}" if single and qs[0][1] != ref else ref
-            desc = '点选提交；选「自定义回复」或引用上文可自由直说' if single else '也可跳过卡片，直接引用上方消息自由回复'
-            spec = ('clarify', ref, select(card_title, qs, vote=single, desc=desc, submit_text='确认提交' if single else '确认'),
-                    {'questions': raw})
-        elif phase == 'colleague_push':
+        if phase == 'colleague_push':
             ref = json.loads(case['body'])['followup_id']
             card = buttons('群友提问 F-' + ref[-6:].upper(), [('draft', '快查拟稿'), ('ignore', '忽略此条')], desc='也可引用上文直回原群')
             card['task_id'] = f'fup_{ref[-12:]}_{secrets.token_hex(6)}'
@@ -323,6 +343,19 @@ def _dispatch(c, root, row, ev, p, key, choices, now):
             cid = business.make_case(c, item, 'control', category='control', note=msg, bot_channel=channel)
             agent_relay._queue_control_receipt(c, cid, msg, now)
             return
+        # A vote card covers one question. Previously issued dropdown cards carry the entire answer.
+        if len(choices) < len(p['questions']):
+            c.execute('UPDATE interactive_cards SET result_detail=? WHERE task_id=?',
+                      (json.dumps(choices), row['task_id']))
+            submitted = c.execute("""SELECT result_detail FROM interactive_cards
+                WHERE kind='clarify' AND target_ref=? AND bot_channel=? AND owner_chat=?
+                AND state='consumed' AND result_detail LIKE '{%'
+                ORDER BY consumed_at, rowid""", (ref, channel, owner))
+            choices = {}
+            for saved in submitted:
+                choices.update(json.loads(saved['result_detail']))
+            if len(choices) < len(p['questions']):
+                return
         clear_pending_custom_reply(c, channel, owner, target_ref=ref)
         answer = '\n'.join(str(question['options'][int(choices[f'q{i}'])]) for i,question in enumerate(p['questions']))
         clarifications.accept_answer(c, q, mid, answer, now)
